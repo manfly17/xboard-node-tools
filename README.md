@@ -104,7 +104,7 @@ bash /root/fix-time.sh
 | 查看帮助 | `bash /root/fix-time.sh --help` |
 | 指定上海时区 | `bash /root/fix-time.sh Asia/Shanghai` |
 
-### Docker 环境与基础依赖安装（仅 Xboard-Node）
+### Docker 环境与基础依赖安装（仅 Xboard-Node需要）
 
 用于为 Xboard-Node 准备 Docker 运行环境，并检查、补装必要的系统基础工具。安装内容包括 Docker CE、Docker CLI、containerd、Docker Buildx、Docker Compose V2，以及 ca-certificates、curl、git、python3。脚本会优先保留已有 Docker 组件和依赖，不主动升级或替换。建议在首次部署 Xboard-Node 前执行。
 
