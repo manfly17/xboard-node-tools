@@ -15,7 +15,7 @@
 
 ```bash
 rm -f /root/AriNode.sh && \
-curl -fsSL https://raw.githubusercontent.com/manfly17/xboard-node-tools/refs/heads/main/AriNode-4.0.sh \
+curl -fsSL https://raw.githubusercontent.com/manfly17/xboard-node-tools/main/AriNode-4.0.sh \
   -o /root/AriNode.sh && \
 chmod +x /root/AriNode.sh && \
 ln -sfn /root/AriNode.sh /usr/local/bin/ari-node && \
@@ -34,7 +34,7 @@ ari-node
 
 ```bash
 rm -f /root/xboard-node.sh && \
-curl -fsSL https://raw.githubusercontent.com/manfly17/xboard-node-tools/refs/heads/main/xboard-node-4.0.sh \
+curl -fsSL https://raw.githubusercontent.com/manfly17/xboard-node-tools/main/xboard-node-4.0.sh \
   -o /root/xboard-node.sh && \
 chmod +x /root/xboard-node.sh && \
 ln -sfn /root/xboard-node.sh /usr/local/bin/xbnode && \
@@ -67,7 +67,7 @@ xbnode
 
 ```bash
 rm -f /root/akdns.sh && \
-curl -fsSL https://raw.githubusercontent.com/manfly17/xboard-node-tools/refs/heads/main/akdns.sh \
+curl -fsSL https://raw.githubusercontent.com/manfly17/xboard-node-tools/main/akdns.sh \
   -o /root/akdns.sh && \
 chmod +x /root/akdns.sh && \
 bash /root/akdns.sh
@@ -77,7 +77,7 @@ bash /root/akdns.sh
 
 ```bash
 rm -f /root/sys-clean.sh && \
-curl -fsSL https://raw.githubusercontent.com/manfly17/xboard-node-tools/refs/heads/main/sys-clean-4.4.sh \
+curl -fsSL https://raw.githubusercontent.com/manfly17/xboard-node-tools/main/sys-clean-4.4.sh \
   -o /root/sys-clean.sh && \
 chmod +x /root/sys-clean.sh && \
 bash /root/sys-clean.sh
@@ -87,7 +87,7 @@ bash /root/sys-clean.sh
 
 ```bash
 rm -f /root/fix-time.sh && \
-curl -fsSL https://raw.githubusercontent.com/manfly17/xboard-node-tools/refs/heads/main/fix-time.sh \
+curl -fsSL https://raw.githubusercontent.com/manfly17/xboard-node-tools/main/fix-time.sh \
   -o /root/fix-time.sh && \
 sed -i '1s/^\xEF\xBB\xBF//;s/\r$//' /root/fix-time.sh && \
 chmod 700 /root/fix-time.sh && \
@@ -115,7 +115,7 @@ bash /root/fix-time.sh
 
 ```bash
 rm -f /root/install-deps.sh && \
-curl -fsSL https://raw.githubusercontent.com/manfly17/xboard-node-tools/refs/heads/main/install-deps-2.3.sh \
+curl -fsSL https://raw.githubusercontent.com/manfly17/xboard-node-tools/main/install-deps-2.3.sh \
   -o /root/install-deps.sh && \
 chmod +x /root/install-deps.sh && \
 bash /root/install-deps.sh
