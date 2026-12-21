@@ -14,7 +14,6 @@
 适用于使用 systemd 运行 AriNode 的 Linux 主机。
 
 ```bash
-rm -f /root/AriNode.sh && \
 curl -fsSL https://raw.githubusercontent.com/manfly17/xboard-node-tools/main/AriNode-4.0.sh \
   -o /root/AriNode.sh && \
 chmod +x /root/AriNode.sh && \
@@ -33,7 +32,6 @@ ari-node
 适用于使用 Docker Compose 部署 Xboard-Node 的 Linux 主机。首次部署前，请确认 Docker Engine 与 Docker Compose V2 已安装；也可先运行下方的系统依赖安装脚本。
 
 ```bash
-rm -f /root/xboard-node.sh && \
 curl -fsSL https://raw.githubusercontent.com/manfly17/xboard-node-tools/main/xboard-node-4.0.sh \
   -o /root/xboard-node.sh && \
 chmod +x /root/xboard-node.sh && \
@@ -66,7 +64,6 @@ xbnode
 ### AKDNS
 
 ```bash
-rm -f /root/akdns.sh && \
 curl -fsSL https://raw.githubusercontent.com/manfly17/xboard-node-tools/main/akdns.sh \
   -o /root/akdns.sh && \
 chmod +x /root/akdns.sh && \
@@ -76,7 +73,6 @@ bash /root/akdns.sh
 ### 系统清理工具
 
 ```bash
-rm -f /root/sys-clean.sh && \
 curl -fsSL https://raw.githubusercontent.com/manfly17/xboard-node-tools/main/sys-clean-4.4.sh \
   -o /root/sys-clean.sh && \
 chmod +x /root/sys-clean.sh && \
@@ -86,7 +82,6 @@ bash /root/sys-clean.sh
 ### 时间校对工具
 
 ```bash
-rm -f /root/fix-time.sh && \
 curl -fsSL https://raw.githubusercontent.com/manfly17/xboard-node-tools/main/fix-time.sh \
   -o /root/fix-time.sh && \
 sed -i '1s/^\xEF\xBB\xBF//;s/\r$//' /root/fix-time.sh && \
@@ -114,7 +109,6 @@ bash /root/fix-time.sh
 用于为 Xboard-Node 准备 Docker 运行环境，并检查、补装必要的系统基础工具。安装内容包括 Docker CE、Docker CLI、containerd、Docker Buildx、Docker Compose V2，以及 ca-certificates、curl、git、python3。脚本会优先保留已有 Docker 组件和依赖，不主动升级或替换。建议在首次部署 Xboard-Node 前执行。
 
 ```bash
-rm -f /root/install-deps.sh && \
 curl -fsSL https://raw.githubusercontent.com/manfly17/xboard-node-tools/main/install-deps-2.3.sh \
   -o /root/install-deps.sh && \
 chmod +x /root/install-deps.sh && \
