@@ -5675,7 +5675,7 @@ show_menu() {
             ui_field "后端版本" "未知"
         fi
     else
-        ui_field "安装状态" "未完整安装" 33
+        ui_field "安装状态" "未安装" 33
         if ((cfg_rc==2)); then ui_field "配置状态" "config.json 格式或结构异常" 31 >&2; fi
     fi
     ui_main_items "AriNode"
