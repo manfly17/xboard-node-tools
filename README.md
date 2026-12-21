@@ -28,7 +28,7 @@ ln -sfn /root/AriNode.sh /usr/local/bin/ari-node && \
 ari-node
 ```
 
-### Xboard-Node（xbnode）
+### Xboard-Node
 
 适用于使用 Docker Compose 部署 Xboard-Node 的 Linux 主机。首次部署前，请确认 Docker Engine 与 Docker Compose V2 已安装；也可先运行下方的系统依赖安装脚本。
 
@@ -109,9 +109,9 @@ bash /root/fix-time.sh
 | 查看帮助 | `bash /root/fix-time.sh --help` |
 | 指定上海时区 | `bash /root/fix-time.sh Asia/Shanghai` |
 
-### 系统依赖安装脚本（仅 xbnode）
+### Docker 环境与基础依赖安装（仅 Xboard-Node）
 
-用于检查和安装 xbnode 运行环境所需依赖。建议在首次部署前执行。
+用于为 Xboard-Node 准备 Docker 运行环境，并检查、补装必要的系统基础工具。包括 Docker CE、Docker CLI、containerd、Docker Buildx、Docker Compose V2，以及 ca-certificates、curl、git、python3。已有 Docker 和依赖会优先保留，不主动升级或替换。建议在首次部署 Xboard-Node 前执行。
 
 ```bash
 rm -f /root/install-deps.sh && \
