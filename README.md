@@ -15,21 +15,6 @@
 
 ---
 
-## 选择管理脚本
-
-两套管理脚本均从 Xboard 普通节点接口（UniProxy v1）读取节点配置，但分别配套不同后端。请按服务器实际部署的后端选择，不要在同一套后端上混用管理脚本。
-
-| 项目 | AriNode | Xboard-Node |
-|---|---|---|
-| 上游后端 | [Foxtea267/AriNode](https://github.com/Foxtea267/AriNode) | [cedar2025/Xboard-Node](https://github.com/cedar2025/Xboard-Node) |
-| 管理脚本 | `arinode/AriNode.sh` | `xbnode/xboard-node.sh` |
-| 管理命令 | `ari-node` | `xbnode` |
-| 部署方式 | Linux / systemd | Docker Compose |
-| 运行内核 | Sing-box / Xray（按协议及传输条件选择） | Sing-box / Xray（按协议及传输条件选择） |
-| 使用说明 | [AriNode 指南](arinode/README.md) | [xbnode 指南](xbnode/README.md) |
-
-> **已有服务器升级：** 建议先从管理菜单执行手动备份。安装向导检测到有效配置时，按提示选择保留现有配置。管理脚本更新与后端程序升级是两项独立操作；更新过程中可能出现短暂服务中断。
-
 ## 快速安装
 
 请使用 `root` 用户，在 Bash 终端执行对应命令。命令从本仓库 `main` 分支下载管理脚本，并建立管理命令。
@@ -74,10 +59,6 @@ xbnode
 
 ## 技术文档
 
-## 进阶技术说明
-
-[**Xboard 双内核协议兼容性说明**](Xboard-双内核协议兼容性说明.md)
-
 ## 界面预览
 
 [![两套脚本主菜单预览](docs/images/main.png)](docs/preview.md)
@@ -86,7 +67,7 @@ xbnode
 
 ## 配套工具
 
-AKDNS、系统清理和时间校对可配合两套节点管理脚本使用。只调整节点自身 DNS 时，优先使用管理菜单 `9`。
+AKDNS、系统清理和时间校对、系统依赖安装脚本可配合节点管理脚本使用。
 
 ### AKDNS
 
@@ -148,9 +129,8 @@ bash /root/install-deps.sh
 
 ## 更新与维护
 
-- **更新管理脚本：** 重新执行本页对应的下载命令。更新前建议先手动备份；安装向导检测到有效配置时，按提示选择保留配置。
-- **升级后端：** 打开管理菜单 `10 → 1`，使用“版本与升级”功能。后端程序/镜像升级与管理脚本更新相互独立。
-
+- **更新后端程序：** 打开对应节点管理菜单 `10 → 1`，进入“版本与升级”，按提示检查并升级 AriNode 或 Xboard-Node 后端程序。
+- **注意：** 此操作更新的是后端程序，不是 AriNode / xbnode 节点管理脚本。管理脚本与后端程序分别维护，升级后端不会自动替换管理脚本。
 ## 上游项目
 
 - [Xboard 前端](https://github.com/cedar2025/Xboard)
