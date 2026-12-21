@@ -24,16 +24,12 @@
 
 适用于运行 systemd 的 Linux 主机（amd64 / arm64）。安装向导会下载官方正式版并校验 SHA-256。
 
-```bash
-(
-  set -e
-  src=https://raw.githubusercontent.com/manfly17/xboard-node-tools/main
-  f=$(mktemp /root/.AriNode.XXXXXX)
-  trap 'rm -f -- "$f"' EXIT
-  curl -fsSL "$src/arinode/AriNode.sh" -o "$f"
-  bash -n "$f"
-  bash "$f" install
-)
+``` bash
+curl -fsSL https://raw.githubusercontent.com/manfly17/AriNode/refs/heads/main/AriNode-4.0.sh \
+  -o /root/AriNode.sh && \
+chmod +x /root/AriNode.sh && \
+ln -sfn /root/AriNode.sh /usr/local/bin/ari-node && \
+/root/AriNode.sh install
 ```
 
 安装后输入 `ari-node` 打开菜单。 &nbsp; [查看脚本](arinode/AriNode.sh) · [安装向导](docs/preview.md#安装向导)
@@ -43,15 +39,11 @@
 用 Docker Compose 在 Debian 或 Ubuntu 上部署 Xboard-Node。缺少 Docker 或 Compose 时，请先运行[系统依赖安装脚本](xbnode/dependencies.md)。
 
 ```bash
-(
-  set -e
-  src=https://raw.githubusercontent.com/manfly17/xboard-node-tools/main
-  f=$(mktemp /root/.xboard-node.XXXXXX)
-  trap 'rm -f -- "$f"' EXIT
-  curl -fsSL "$src/xbnode/xboard-node.sh" -o "$f"
-  bash -n "$f"
-  bash "$f" install
-)
+curl -fsSL https://raw.githubusercontent.com/manfly17/Xboard-Node/refs/heads/dev/xboard-node-4.0.sh \
+  -o /root/xboard-node.sh && \
+chmod +x /root/xboard-node.sh && \
+ln -sfn /root/xboard-node.sh /usr/local/bin/xbnode && \
+/root/xboard-node.sh install
 ```
 
 安装后输入 `xbnode` 打开菜单。 &nbsp; [查看脚本](xbnode/xboard-node.sh) · [安装向导](docs/preview.md#安装向导)
