@@ -5,19 +5,9 @@
   统一管理 AriNode / Xboard-Node，提供节点部署、双内核选择、DNS、TLS 证书、备份恢复及系统维护工具。
 </p>
 
-<p align="center">
-  <a href="#快速安装">快速安装</a> ·
-  <a href="#节点协议与内核支持">协议支持</a> ·
-  <a href="#tls-与证书判断">证书判断</a> ·
-  <a href="docs/preview.md">界面预览</a> ·
-  <a href="#配套工具">配套工具</a>
-</p>
-
 ---
 
 ## 快速安装
-
-请使用 `root` 用户，在 Bash 终端执行对应命令。命令从本仓库 `main` 分支下载管理脚本，并建立管理命令。
 
 ### AriNode
 
@@ -57,7 +47,11 @@ ln -sfn /root/xboard-node.sh /usr/local/bin/xbnode && \
 xbnode
 ```
 
-## 技术文档
+## 协议与证书兼容性
+
+本节提供进阶技术说明，涵盖节点协议支持范围、Sing-box / Xray 内核选择、TLS 证书判断、证书域名自动获取及 DNS 配置关系。
+
+[**查看：Xboard 双内核协议兼容性说明**](Xboard-双内核协议兼容性说明.md)
 
 ## 界面预览
 
