@@ -2,7 +2,7 @@
 
 <p align="center">
   <strong>Xboard 节点管理脚本与配套 Linux 工具</strong><br>
-  统一管理 AriNode / Xboard-Node，提供节点部署、双内核选择、DNS、TLS 证书、备份恢复及系统维护工具。
+  面向 AriNode 与 Xboard-Node 的统一管理工具集，提供节点部署、双内核管理、DNS 配置、TLS 证书管理、备份恢复及 Linux 系统维护功能。
 </p>
 
 ---
@@ -49,7 +49,7 @@ xbnode
 
 ## 协议与证书兼容性
 
-本节提供进阶技术说明，涵盖节点协议支持范围、Sing-box / Xray 内核选择、TLS 证书判断、证书域名自动获取及 DNS 配置关系。
+进阶技术说明整理了节点协议支持范围、Sing-box / Xray 内核选择规则、TLS 与 REALITY 参数、证书配置及域名判断、DNS 配置关系和端口冲突检查。
 
 [**查看：Xboard 双内核协议兼容性说明**](Xboard-双内核协议兼容性说明.md)
 
@@ -61,7 +61,7 @@ xbnode
 
 ## 配套工具
 
-AKDNS、系统清理和时间校对、系统依赖安装脚本可配合节点管理脚本使用。
+提供 DNS 管理、系统清理、时间校对及 Docker 环境与基础依赖安装工具，可根据实际需求独立使用。
 
 ### AKDNS
 
@@ -111,7 +111,7 @@ bash /root/fix-time.sh
 
 ### Docker 环境与基础依赖安装（仅 Xboard-Node）
 
-用于为 Xboard-Node 准备 Docker 运行环境，并检查、补装必要的系统基础工具。包括 Docker CE、Docker CLI、containerd、Docker Buildx、Docker Compose V2，以及 ca-certificates、curl、git、python3。已有 Docker 和依赖会优先保留，不主动升级或替换。建议在首次部署 Xboard-Node 前执行。
+用于为 Xboard-Node 准备 Docker 运行环境，并检查、补装必要的系统基础工具。安装内容包括 Docker CE、Docker CLI、containerd、Docker Buildx、Docker Compose V2，以及 ca-certificates、curl、git、python3。脚本会优先保留已有 Docker 组件和依赖，不主动升级或替换。建议在首次部署 Xboard-Node 前执行。
 
 ```bash
 rm -f /root/install-deps.sh && \
@@ -125,6 +125,7 @@ bash /root/install-deps.sh
 
 - **更新后端程序：** 打开对应节点管理菜单 `10 → 1`，进入“版本与升级”，按提示检查并升级 AriNode 或 Xboard-Node 后端程序。
 - **注意：** 此操作更新的是后端程序，不是 AriNode / xbnode 节点管理脚本。管理脚本与后端程序分别维护，升级后端不会自动替换管理脚本。
+
 ## 上游项目
 
 - [Xboard 前端](https://github.com/cedar2025/Xboard)
