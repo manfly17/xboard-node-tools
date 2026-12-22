@@ -7,9 +7,12 @@
 # Supported OS:
 # Debian 11 / 12 / 13
 # Ubuntu 20.04 / 22.04 / 24.04 / 26.04
+# CentOS Linux 7 / 8
+# CentOS Stream 8 / 9 / 10
 #
 # Supported architectures:
 # amd64 / arm64 / armhf / ppc64el / s390x
+# CentOS: x86_64 / aarch64 / armv7l / ppc64le / s390x
 #
 # Docker cleanup preserves containers, tagged images and volumes.
 # Disk usage and Docker details are available under System information.
@@ -184,7 +187,12 @@ check_system() {
     unset ID VERSION_ID PRETTY_NAME
     # shellcheck disable=SC1091
     source /etc/os-release
+    configure_system
+}
 
+configure_system() {
+    PKG_MANAGER=apt
+    RPM_CACHE_DIR=""
     case "${ID:-}" in
         debian)
             case "${VERSION_ID:-}" in
@@ -204,6 +212,28 @@ check_system() {
                     ;;
             esac
             ;;
+        centos|centos-stream)
+            # Linux 与 Stream 通常都使用 ID=centos，按主版本选择本机包管理器。
+            if [[ ! "${VERSION_ID:-}" =~ ^(7|8|9|10)([.][0-9]+)*$ ]]; then
+                err "不支持的 CentOS 版本：${VERSION_ID:-unknown}"
+                exit 1
+            fi
+            if [[ "${VERSION_ID%%.*}" == 7 ]]; then
+                PKG_MANAGER=yum
+                RPM_CACHE_DIR=/var/cache/yum
+                if ! command -v yum >/dev/null 2>&1 && command -v dnf >/dev/null 2>&1; then
+                    PKG_MANAGER=dnf
+                    RPM_CACHE_DIR=/var/cache/dnf
+                fi
+            else
+                # 8 及以上的 yum 通常是 DNF 的兼容入口，共用 DNF 缓存。
+                PKG_MANAGER=dnf
+                RPM_CACHE_DIR=/var/cache/dnf
+                if ! command -v dnf >/dev/null 2>&1 && command -v yum >/dev/null 2>&1; then
+                    PKG_MANAGER=yum
+                fi
+            fi
+            ;;
         *)
             err "不支持的系统：${ID:-unknown}"
             exit 1
@@ -216,7 +246,11 @@ check_system() {
 check_arch() {
     local arch
 
-    arch="$(dpkg --print-architecture 2>/dev/null || uname -m)"
+    if [[ "$PKG_MANAGER" == apt ]]; then
+        arch="$(dpkg --print-architecture 2>/dev/null || uname -m)"
+    else
+        arch="$(uname -m)"
+    fi
 
     case "$arch" in
         amd64|arm64|armhf|ppc64el|s390x)
@@ -239,6 +273,7 @@ check_arch() {
             exit 1
             ;;
     esac
+    if [[ "$PKG_MANAGER" != apt ]]; then ARCH="$arch"; fi
 }
 
 # 清理脚本仅管理本机 Docker。拒绝远端环境，后续调用固定同一本地 socket。
@@ -407,6 +442,21 @@ application_manager_running() {
     return 1
 }
 
+# 精简版 CentOS 8 可能仅有系统解释器。只用标准库，无法运行时保留待检查文件。
+select_python() {
+    local candidate
+    SCAN_PYTHON=""
+    for candidate in "$(type -P python3 || :)" /usr/libexec/platform-python; do
+        if [[ "$candidate" == /usr/libexec/platform-python && "$PKG_MANAGER" == apt ]]; then continue; fi
+        [[ -x "$candidate" && -f "$candidate" ]] || continue
+        if "$candidate" -I -S -c 'import sys; sys.exit(sys.version_info < (3, 6))' 2>/dev/null; then
+            SCAN_PYTHON="$candidate"
+            return 0
+        fi
+    done
+    return 1
+}
+
 # 安全模式只扫描过期安装残留，普通临时文件交给系统规则。深度模式合并两类统计。
 scan_candidates() {
     local category="$1" days="$2" action="$3" label state part stats
@@ -421,8 +471,8 @@ scan_candidates() {
         crash) label="崩溃报告" ;;
         *) return 1 ;;
     esac
-    if [[ ! -x "$(type -P python3)" ]]; then
-        warn "Python 3 不可用，已保留需要逐项检查的文件。"
+    if [[ -z "${SCAN_PYTHON:-}" ]]; then
+        warn "Python 3.6 及以上版本不可用，已保留需要逐项检查的文件。"
         if [[ "$action" == preview ]]; then retained_categories+=" ${parts[*]}"; fi
         return 1
     fi
@@ -474,7 +524,7 @@ scan_candidates() {
 # 预览和清理使用同一分类器。所有路径来自固定根目录，以目录描述符逐级打开。
 # 扫描与占用检查全部完成后才删除，拒绝跨挂载、跟随符号链接及删除刚被替换的文件。
 scan_category() {
-    python3 -I -S - "$1" "$2" "$3" "$4" <<'PYSCAN'
+    "$SCAN_PYTHON" -I -S - "$1" "$2" "$3" "$4" "$PKG_MANAGER" <<'PYSCAN'
 import os
 import re
 import stat
@@ -482,7 +532,7 @@ import sys
 import time
 from contextlib import contextmanager
 
-category, days, action, label = sys.argv[1:]
+category, days, action, label, manager = sys.argv[1:]
 # 只匹配默认安装位置的临时名称，不解析项目配置，也不遍历整个应用目录。
 # 字典的键是固定父目录，值是 (临时文件类型, 名称模式) 的列表。
 scratch = {
@@ -526,10 +576,13 @@ roots = {"logs": ["/var/log"], "temp": ["/tmp", "/var/tmp"], "crash": ["/var/cra
 roots.update({key: list(paths) for key, paths in scratch.items()})
 if category not in roots or days not in ("0", "1", "3", "7") or action not in ("preview", "apply"):
     sys.exit("清理范围参数错误")
-cutoff = time.time_ns() - int(days)*86400*10**9
+now_ns = time.time_ns() if hasattr(time, "time_ns") else int(time.time()*10**9)
+cutoff = now_ns - int(days)*86400*10**9
 flags = os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW
 probe = os.O_PATH | os.O_CLOEXEC | os.O_NOFOLLOW
 rotated = re.compile(r"(?:.+\.log|syslog|messages|wtmp|btmp|faillog)\.(?:old|[0-9]+)(?:\.(?:gz|xz|bz2|zst|lz4))?\Z")
+# CentOS logrotate 默认日期后缀。仅补充 /var/log 直属系统日志，不扩大业务目录匹配范围。
+rpm_rotated = re.compile(r"(?:messages|cron|maillog|yum\.log|dnf(?:\.rpm|\.librepo)?\.log)-[0-9]{8}(?:\.(?:gz|xz|bz2|zst|lz4))?\Z")
 skip_names = {".X11-unix", ".XIM-unix", ".ICE-unix", ".font-unix", ".X0-lock", ".Test-unix"}
 skip_prefix = ("systemd-private-", "sess_", "ssh-", "gpg-", "tmux-",
                "arinode-release.", "arinode-upgrade-manager.", "xboard-apt.",
@@ -539,6 +592,10 @@ rejected, failed, removed, size = 0, False, 0, 0
 
 def warn(message, path):
     print("  [注意]  %s %s" % (message, ascii(path)), file=sys.stderr)
+
+def scan_entries(fd):
+    # Python 3.6 的 scandir 不接受 fd。通过本进程的已打开描述符读取同一目录。
+    return os.scandir(fd if os.scandir in os.supports_fd else "/proc/self/fd/%d" % fd)
 
 def identity(st):
     return st.st_dev, st.st_ino
@@ -600,7 +657,7 @@ def whole_tree(fd, path, mnt, initial):
             return False
         if remember(base, current) != mnt or signature(os.fstat(current)) != signature(before):
             return False
-        with os.scandir(current) as entries:
+        with scan_entries(current) as entries:
             for entry in entries:
                 child = os.path.join(base, entry.name)
                 st = child_info(current, entry.name, mnt)
@@ -670,7 +727,7 @@ def require_scan_root(fd):
 def visit_scratch(fd, base, mnt):
     # 通用系统目录内没有匹配项时不参与本类清理。
     rules = [(kind, re.compile(pattern)) for kind, pattern in scratch[category][base]]
-    with os.scandir(fd) as entries:
+    with scan_entries(fd) as entries:
         for entry in entries:
             kind = next((k for k, pattern in rules if pattern.fullmatch(entry.name)), None)
             if not kind:
@@ -687,7 +744,7 @@ def visit_scratch(fd, base, mnt):
                 elif stat.S_ISDIR(st.st_mode):
                     with opened(entry.name, flags, fd) as sub:
                         if kind == "empty":
-                            with os.scandir(sub) as children:
+                            with scan_entries(sub) as children:
                                 if next(children, None) is not None:
                                     continue
                         nodes = whole_tree(sub, path, mnt, st)
@@ -697,7 +754,7 @@ def visit_scratch(fd, base, mnt):
                 continue
 
 def visit(fd, base, mnt):
-    with os.scandir(fd) as entries:
+    with scan_entries(fd) as entries:
         for entry in entries:
             name = entry.name
             path = os.path.join(base, name)
@@ -720,14 +777,15 @@ def visit(fd, base, mnt):
                         if remember(path, sub) != mnt or signature(os.fstat(sub)) != signature(st):
                             raise OSError("扫描时目录发生变化")
                         if category == "temp" and st.st_mtime_ns < cutoff:
-                            with os.scandir(sub) as contents:
+                            with scan_entries(sub) as contents:
                                 if next(contents, None) is None:
                                     add([(path, st)])
                                     continue
                         visit(sub, path, mnt)
                 elif stat.S_ISREG(st.st_mode) and st.st_nlink == 1 and st.st_mtime_ns < cutoff:
                     if (category == "temp"
-                            or (category == "logs" and rotated.fullmatch(name))
+                            or (category == "logs" and (rotated.fullmatch(name) or
+                                (manager != "apt" and base == "/var/log" and rpm_rotated.fullmatch(name))))
                             or (category == "crash" and name.endswith((".crash", ".upload", ".uploaded")))):
                         add([(path, st)])
             except FileNotFoundError:
@@ -845,7 +903,8 @@ show_top_files() {
 
 list_large_files() {
     local dir="$1" count="$2" n row
-    if [[ ! -x "$(type -P python3)" ]]; then
+    local SCAN_PYTHON
+    if ! select_python; then
         # 无 Python 的精简系统沿用 find，只读输出并保留文件名边界。
         if ! timeout -k 3 90 find "$dir" -xdev -type f -size +0c -printf '%s\t%P\0' |
             LC_ALL=C sort -zrn | (
@@ -861,7 +920,7 @@ list_large_files() {
         fi
         return 0
     fi
-    if ! timeout -k 3 90 python3 -I -S - "$dir" "$count" <<'PYTOP'
+    if ! timeout -k 3 90 "$SCAN_PYTHON" -I -S - "$dir" "$count" <<'PYTOP'
 import heapq, os, stat, sys
 root = sys.argv[1]
 device = os.stat(root).st_dev
@@ -1177,30 +1236,91 @@ review_optional_packages() {
     return "$failed"
 }
 
-clean_journal() {
-    local days="$1"
+# 只检查正在运行的事务，不删除锁文件。实际清理由包管理器自行加锁执行。
+rpm_cache_busy() {
+    local file pid
+    for file in /run/yum.pid /run/dnf.pid "$RPM_CACHE_DIR"/{metadata,download,rpmdb}_lock.pid; do
+        [[ ! -L "$file" ]] || return 0
+        [[ -e "$file" ]] || continue
+        [[ -f "$file" && -r "$file" ]] || return 0
+        pid="$(cat -- "$file" 2>/dev/null)" || return 0
+        [[ "$pid" =~ ^[1-9][0-9]*$ ]] || return 0
+        [[ -d "/proc/$pid" ]] && return 0
+    done
+    return 1
+}
 
-    echo
-    if [[ "$days" == 0 ]]; then
-        ui_section "systemd 日志" "轮转后清理归档，保留新的活动日志"
-    else
-        ui_section "systemd 日志" "保留最近 $days 天"
+clean_rpm_cache() {
+    local target label name="${PKG_MANAGER^^}"
+    case "$1" in
+        safe) target=packages; label="下载缓存" ;;
+        deep) target=all; label="下载缓存和仓库元数据" ;;
+        *) return 1 ;;
+    esac
+    ui_section "$name $label"
+    if ! command -v "$PKG_MANAGER" >/dev/null 2>&1; then
+        warn "未找到 DNF 或 YUM，已保留软件缓存。"
+        return 1
     fi
+    if rpm_cache_busy; then
+        warn "$name 正忙或锁状态不明，已保留软件缓存。"
+        return 1
+    fi
+    if timeout -k 5 180 "$PKG_MANAGER" clean "$target" </dev/null; then
+        log "已清理 $name $label。"
+    else
+        fail "$name 缓存清理失败。"
+        return 1
+    fi
+}
+
+clean_package_cache() {
+    local failed=0
+    if [[ "$PKG_MANAGER" != apt ]]; then
+        clean_rpm_cache "$1"
+        return $?
+    fi
+    clean_apt || failed=1
+    if [[ "$1" == deep ]]; then
+        clean_apt_lists_review || failed=1
+        clean_apt_binary_cache || failed=1
+    fi
+    return "$failed"
+}
+
+clean_journal() {
+    local days="$1" help_text option
+    local -a args
+    echo
     if ! command -v journalctl >/dev/null 2>&1; then
         warn "未检测到 journalctl，跳过。"
         return 1
     fi
-
+    help_text="$(LC_ALL=C journalctl --help 2>/dev/null)" || { warn "无法确认 journalctl 功能。"; return 1; }
     if [[ "$days" == 0 ]]; then
-        # rotate 将活动日志切换为新的活动文件；vacuum 只删除已归档文件。
-        if timeout -k 5 240 journalctl --rotate --vacuum-size=1; then
+        ui_section "systemd 日志" "清理归档，保留活动日志"
+        option="--vacuum-size=1"
+    else
+        ui_section "systemd 日志" "保留最近 $days 天"
+        option="--vacuum-time=${days}d"
+    fi
+    if [[ "$help_text" != *"${option%%=*}"* ]]; then
+        warn "当前 journalctl 不支持 ${option%%=*}，已保留日志。"
+        return 1
+    fi
+    # 部分 CentOS 7 版本提供 vacuum 但无 --rotate，只清理已有归档。
+    args=("$option")
+    if [[ "$help_text" == *--rotate* ]]; then
+        args=(--rotate "$option")
+    else
+        info "当前 journalctl 不支持轮转，仅清理已有归档。"
+    fi
+    if timeout -k 5 240 journalctl "${args[@]}"; then
+        if [[ "$days" == 0 ]]; then
             log "已清理 systemd 归档日志。"
         else
-            fail "systemd 归档日志未完全清理。"
-            return 1
+            log "已清理超过 ${days} 天的 systemd 归档日志。"
         fi
-    elif timeout -k 5 240 journalctl --rotate --vacuum-time="${days}d"; then
-        log "已清理超过 ${days} 天的 systemd 归档日志。"
     else
         fail "systemd 日志未完全清理。"
         return 1
@@ -1211,14 +1331,21 @@ clean_active_logs() {
     local file failed=0
     echo
     ui_section "系统日志与登录记录" "清空内容，保留文件"
-    # 仅处理常见系统日志及登录审计文件，不触碰应用目录中的业务日志。
-    for file in \
-        /var/log/syslog /var/log/auth.log /var/log/kern.log \
-        /var/log/daemon.log /var/log/messages /var/log/user.log \
-        /var/log/debug /var/log/dpkg.log /var/log/alternatives.log \
-        /var/log/btmp /var/log/wtmp \
-        /var/log/apt/history.log /var/log/apt/term.log; do
+    # 保持原清理范围，CentOS 不访问 APT、dpkg 的日志路径。
+    local -a files=(/var/log/messages /var/log/btmp /var/log/wtmp)
+    if [[ "$PKG_MANAGER" == apt ]]; then
+        files+=(/var/log/syslog /var/log/auth.log /var/log/kern.log
+                /var/log/daemon.log /var/log/user.log /var/log/debug
+                /var/log/dpkg.log /var/log/alternatives.log
+                /var/log/apt/history.log /var/log/apt/term.log)
+    fi
+    for file in "${files[@]}"; do
         [[ -f "$file" ]] || continue
+        if [[ -L "$file" || -L "${file%/*}" || "$(stat -c %h -- "$file")" != 1 ]]; then
+            warn "日志路径或链接数异常，已保留 $file"
+            failed=1
+            continue
+        fi
         if : > "$file"; then
             log "已清空 $file"
         else
@@ -1231,7 +1358,8 @@ clean_active_logs() {
 
 tmpfiles_build_excludes() {
     local dir
-    TMPFILES_EXCLUDE_ARGS=()
+    # 同时保护本工具日志，并避免 CentOS 7 的 Bash 4.2 在 set -u 下展开空数组。
+    TMPFILES_EXCLUDE_ARGS=("--exclude-prefix=$SCHEDULE_LOG_DIR")
     # 暂存目录由分类扫描统一处理，避免系统规则先清掉快照或未满 7 天的文件。
     for dir in /var/tmp/{arinode-release.,arinode-upgrade-manager.,xboard-apt.}* \
                /tmp/{arinode-setup-,arinode-panel-cert-check-}* \
@@ -1246,6 +1374,45 @@ tmpfiles_build_excludes() {
     fi
 }
 
+# 旧版 systemd 没有 --replace。按 /etc、/run、/usr/lib 优先级选取同名规则，
+# 再按文件名排序；额外排除规则仅存于持锁期间的私有工作目录。
+legacy_tmpfiles_clean() {
+    local dir path name
+    local -A selected=()
+    local -a configs
+    [[ -n "$SYSCLEAN_WORK" && -d "$SYSCLEAN_WORK" ]] || return 1
+    cat > "$SYSCLEAN_WORK/keep.conf" || return 1
+    configs=("$SYSCLEAN_WORK/keep.conf")
+    : > "$SYSCLEAN_WORK/names" || return 1
+    for dir in /usr/lib/tmpfiles.d /run/tmpfiles.d /etc/tmpfiles.d; do
+        for path in "$dir"/*.conf; do
+            [[ -e "$path" || -L "$path" ]] || continue
+            name="${path##*/}"
+            selected["$name"]="$path"
+            printf '%s\0' "$name" >> "$SYSCLEAN_WORK/names" || return 1
+        done
+    done
+    LC_ALL=C sort -zu "$SYSCLEAN_WORK/names" > "$SYSCLEAN_WORK/sorted" || return 1
+    while IFS= read -r -d '' name; do
+        path="${selected[$name]}"
+        [[ "$path" -ef /dev/null ]] && continue
+        [[ -f "$path" && -r "$path" ]] || return 1
+        configs+=("$path")
+    done < "$SYSCLEAN_WORK/sorted"
+    timeout -k 5 300 systemd-tmpfiles --clean "${TMPFILES_EXCLUDE_ARGS[@]}" "${configs[@]}"
+}
+
+run_tmpfiles_rules() {
+    local options
+    options="$(LC_ALL=C systemd-tmpfiles --help 2>/dev/null)" || return 1
+    if [[ "$options" == *--replace=* ]]; then
+        timeout -k 5 300 systemd-tmpfiles --clean "${TMPFILES_EXCLUDE_ARGS[@]}" \
+            --replace="/run/tmpfiles.d/sys-clean-${BASHPID}.conf" -
+    else
+        legacy_tmpfiles_clean
+    fi
+}
+
 clean_temp() {
     command -v systemd-tmpfiles >/dev/null || { warn "缺少 systemd-tmpfiles。"; return 1; }
     tmpfiles_build_excludes
@@ -1253,8 +1420,7 @@ clean_temp() {
     ui_section "系统临时文件" "按本机 systemd-tmpfiles 规则清理"
     # --exclude-prefix 过滤规则本身，父目录的清理规则仍可能清掉子目录。
     # 通过标准输入给本次调用补充 x 规则，不在系统中写入或修改 tmpfiles 配置。
-    if timeout -k 5 300 systemd-tmpfiles --clean "${TMPFILES_EXCLUDE_ARGS[@]}" \
-        --replace="/run/tmpfiles.d/sys-clean-${BASHPID}.conf" - <<'TMPFILES_KEEP'
+    if run_tmpfiles_rules <<'TMPFILES_KEEP'
 x /var/tmp/arinode-release.* - - - - -
 x /var/tmp/arinode-upgrade-manager.* - - - - -
 x /var/tmp/xboard-apt.* - - - - -
@@ -1273,9 +1439,9 @@ deep_cleanup_preview() {
     ui_title "清理预览" "当前估算，尚未删除文件"
     ui_section "文件扫描" "临时文件含安装和升级残留，使用中的项目会跳过"
     local category
-    if [[ "${can_scan:-1}" == 0 || ! -x "$(type -P python3)" ]]; then
+    if [[ "${can_scan:-1}" == 0 || -z "${SCAN_PYTHON:-}" ]]; then
         retained_categories=" logs temp ari xb crash"
-        warn "Python 3 不可用，将跳过轮转日志、临时文件和崩溃报告的扫描。"
+        warn "Python 3.6 及以上版本不可用，将跳过轮转日志、临时文件和崩溃报告的扫描。"
     else
         for category in logs temp crash; do
             scan_candidates "$category" 0 preview || preview_failed=1
@@ -1287,18 +1453,27 @@ deep_cleanup_preview() {
     fi
 
     echo
-    if command -v systemd-tmpfiles >/dev/null 2>&1; then
+    if [[ " ${retained_categories:-} " == *" temp "* ]]; then
+        ui_field "系统规则" "临时文件未通过预览，本次跳过 systemd-tmpfiles"
+    elif command -v systemd-tmpfiles >/dev/null 2>&1; then
         ui_field "系统规则" "按本机规则先清理，可能处理部分预览项目"
     else
         warn "未找到 systemd-tmpfiles，无法执行系统临时文件清理规则。"
     fi
 
     printf '\n'
-    ui_section "APT 缓存与索引" "确认后清空"
-    printf '  下载缓存        约 %s\n' "$(format_size "$(get_path_size_bytes /var/cache/apt/archives)")"
-    printf '  软件索引        约 %s\n' "$(format_size "$(get_path_size_bytes /var/lib/apt/lists)")"
-    printf '  二进制缓存      约 %s\n' "$(format_size "$(( $(get_path_size_bytes /var/cache/apt/pkgcache.bin) + $(get_path_size_bytes /var/cache/apt/srcpkgcache.bin) ))")"
-    info "清理后，下次安装或升级软件前请运行 apt-get update。"
+    if [[ "$PKG_MANAGER" == apt ]]; then
+        ui_section "APT 缓存与索引" "确认后清空"
+        printf '  下载缓存        约 %s\n' "$(format_size "$(get_path_size_bytes /var/cache/apt/archives)")"
+        printf '  软件索引        约 %s\n' "$(format_size "$(get_path_size_bytes /var/lib/apt/lists)")"
+        printf '  二进制缓存      约 %s\n' "$(format_size "$(( $(get_path_size_bytes /var/cache/apt/pkgcache.bin) + $(get_path_size_bytes /var/cache/apt/srcpkgcache.bin) ))")"
+        info "清理后，下次安装或升级软件前请运行 apt-get update。"
+    else
+        ui_section "${PKG_MANAGER^^} 缓存" "下载包和仓库元数据"
+        ui_field "默认目录" "$RPM_CACHE_DIR    约 $(format_size "$(get_path_size_bytes "$RPM_CACHE_DIR")")"
+        info "以上为默认目录总占用，实际清理范围由 $PKG_MANAGER clean all 决定。"
+        warn "重新获取元数据需要可用的软件源。若软件源已失效，请取消并改用安全清理。"
+    fi
 
     printf '\n'
     ui_section "系统日志与登录记录" "以下为 systemd 日志总占用"
@@ -1308,7 +1483,11 @@ deep_cleanup_preview() {
     fi
     printf '\n'
     ui_line '1;33' '[注意]' '  将清空指定日志和 btmp、wtmp 登录记录。临时文件不限天数。'
-    info "本次确认包含 APT 索引。卸载依赖或插件时会另行询问。"
+    if [[ "$PKG_MANAGER" == apt ]]; then
+        info "本次确认包含 APT 索引。卸载依赖或插件时会另行询问。"
+    else
+        info "本次确认包含仓库元数据，不卸载软件或插件。"
+    fi
 }
 
 system_cleanup_execute() {
@@ -1318,10 +1497,8 @@ system_cleanup_execute() {
 
     ui_title "系统清理进度"
 
-    clean_apt || failed=1
+    clean_package_cache "$mode" || failed=1
     if [[ "$mode" == deep ]]; then
-        clean_apt_lists_review || failed=1
-        clean_apt_binary_cache || failed=1
         clean_active_logs || failed=1
     fi
     clean_journal "$days" || failed=1
@@ -1337,17 +1514,21 @@ system_cleanup_execute() {
         scan_candidates temp "$days" apply || failed=1
         scan_candidates crash "$days" apply || failed=1
     elif [[ "$mode" == safe || "$scheduled" == 1 ]]; then
-        warn "Python 3 不可用，已保留需要逐项检查的文件。"
+        warn "Python 3.6 及以上版本不可用，已保留需要逐项检查的文件。"
     fi
     if (( preview_failed )); then failed=1; fi
     if [[ "$mode" == deep ]]; then
-        if [[ "$scheduled" == 1 ]]; then
-            info "定时任务不会卸载依赖或 Docker 插件。"
+        if [[ "$PKG_MANAGER" == apt ]]; then
+            if [[ "$scheduled" == 1 ]]; then
+                info "定时任务不会卸载依赖或 Docker 插件。"
+            else
+                clean_apt_autoremove_review || failed=1
+                review_optional_packages || failed=1
+            fi
+            report_apt_index_policy
         else
-            clean_apt_autoremove_review || failed=1
-            review_optional_packages || failed=1
+            info "CentOS 保留已安装的软件及 Docker 插件。下次使用软件仓库时可能需要重新下载元数据。"
         fi
-        report_apt_index_policy
     fi
     after="$(get_disk_used)" || after=""
 
@@ -1403,13 +1584,18 @@ system_cleanup() {
     local scheduled="${2:-0}"
     # 预览和执行共用本轮保留列表，返回菜单后自动清空。
     local days retained_categories="" preview_failed=0 can_scan=1
-    [[ -x "$(type -P python3)" ]] || can_scan=0
+    local SCAN_PYTHON
+    select_python || can_scan=0
 
     if [[ "$mode" == "safe" ]]; then
         days=7
 
         ui_title "安全清理" "系统文件"
-        ui_field "下载缓存" "清空 APT 下载缓存，保留软件索引和二进制缓存"
+        if [[ "$PKG_MANAGER" == apt ]]; then
+            ui_field "下载缓存" "清空 APT 下载缓存，保留软件索引和二进制缓存"
+        else
+            ui_field "下载缓存" "清理 ${PKG_MANAGER^^} 已下载的软件包，保留仓库元数据"
+        fi
         ui_field "系统日志" "systemd 日志保留 7 天，不主动清理普通轮转日志"
         ui_field "崩溃报告" "清理超过 7 天的报告"
         ui_field "临时文件" "按本机规则清理，安装和升级残留保留 7 天"
@@ -1421,13 +1607,23 @@ system_cleanup() {
         days=0
 
         ui_title "深度清理" "系统文件"
-        ui_field "APT 缓存" "清空下载缓存、软件索引和二进制缓存"
+        if [[ "$PKG_MANAGER" == apt ]]; then
+            ui_field "APT 缓存" "清空下载缓存、软件索引和二进制缓存"
+        else
+            ui_field "${PKG_MANAGER^^} 缓存" "清理下载缓存和仓库元数据"
+        fi
         ui_field "系统日志" "清理 systemd 归档和轮转日志，清空指定的活动日志"
         ui_field "登录记录" "清空 btmp 和 wtmp 的内容，保留文件"
         ui_field "临时文件" "清理符合条件的文件、空目录和安装升级残留"
         ui_field "崩溃报告" "清理符合条件的报告，不限保留天数"
-        ui_field "系统规则" "另按本机规则清理 /tmp 和 /var/tmp 等目录"
-        if [[ "$scheduled" == "1" ]]; then
+        if (( can_scan )); then
+            ui_field "系统规则" "另按本机规则清理 /tmp 和 /var/tmp 等目录"
+        else
+            ui_field "系统规则" "无法扫描临时文件，本次跳过 systemd-tmpfiles"
+        fi
+        if [[ "$PKG_MANAGER" != apt ]]; then
+            ui_field "软件卸载" "CentOS 保留所有已安装的软件和插件"
+        elif [[ "$scheduled" == "1" ]]; then
             ui_field "软件卸载" "定时任务不会卸载软件或插件"
         else
             ui_field "另行确认" "卸载多余依赖或 Docker Model Runner 插件"
@@ -1440,7 +1636,13 @@ system_cleanup() {
         ui_line '1;33' '[注意]' '  临时文件不设保留天数。请先移走需要保留的数据。'
     fi
 
-    if apt_is_busy; then
+    if [[ "$PKG_MANAGER" != apt ]]; then
+        if ! command -v "$PKG_MANAGER" >/dev/null 2>&1; then
+            warn "未找到 DNF 或 YUM，无法清理软件缓存。"
+        elif rpm_cache_busy; then
+            warn "${PKG_MANAGER^^} 正忙或锁状态不明，清理缓存前会再次检查。"
+        fi
+    elif apt_is_busy; then
         warn "APT 或 dpkg 正忙，或无法确认锁状态。"
         info "处理缓存或卸载软件前会再次检查。其他项目照常执行。" >&2
     fi
@@ -1497,6 +1699,8 @@ docker_network_list() {
 remove_reviewed_networks() {
     local id row full name driver scope used ingress config
     local details='{{.Name}} {{.Driver}} {{.Scope}} {{with .Containers}}{{len .}}{{else}}0{{end}} {{.Ingress}} {{.ConfigOnly}}'
+    # Bash 4.2 在 set -u 下不可直接展开空数组。
+    (( ${#REVIEWED_NETWORKS[@]} )) || return 0
     for id in "${REVIEWED_NETWORKS[@]}"; do
         # 预览后再次核实网络仍为空闲、属于本机自定义网络，防止并发部署时误删。
         row="$(docker_cli network inspect --format "{{.Id}} $details" "$id" 2>/dev/null)" || return 1
@@ -1690,17 +1894,27 @@ ui_resource_usage() {
 ui_directory_usage() {
     local size path journal
     local -A sizes=()
+    local -a cache_paths
+    if [[ "$PKG_MANAGER" == apt ]]; then
+        cache_paths=(/var/cache/apt/archives /var/lib/apt/lists)
+    else
+        cache_paths=("$RPM_CACHE_DIR")
+    fi
     while read -r size path; do
         [[ "$size" != 0 ]] || size=0B
         [[ -n "$path" ]] && sizes["$path"]="$size"
-    done < <(LC_ALL=C timeout -k 3 60 du -shx /var/cache/apt/archives /var/lib/apt/lists \
+    done < <(LC_ALL=C timeout -k 3 60 du -shx "${cache_paths[@]}" \
         /var/log /tmp /var/tmp 2>/dev/null)
     journal="$(LC_ALL=C timeout -k 2 30 journalctl --disk-usage 2>/dev/null |
         awk '/take up / {sub(/^.*take up /,""); print $1; exit}')" || journal=''
     ui_line '1;36' "常用目录占用"
     ui_field "日志" "/var/log ${sizes[/var/log]:-未知}${journal:+    systemd 日志 $journal}"
     ui_field "临时文件" "/tmp ${sizes[/tmp]:-未知}    /var/tmp ${sizes[/var/tmp]:-未知}"
-    ui_field "APT" "下载缓存 ${sizes[/var/cache/apt/archives]:-未知}    软件索引 ${sizes[/var/lib/apt/lists]:-未知}"
+    if [[ "$PKG_MANAGER" == apt ]]; then
+        ui_field "APT" "下载缓存 ${sizes[/var/cache/apt/archives]:-未知}    软件索引 ${sizes[/var/lib/apt/lists]:-未知}"
+    else
+        ui_field "${PKG_MANAGER^^}" "默认缓存目录 $RPM_CACHE_DIR    ${sizes[$RPM_CACHE_DIR]:-无数据}"
+    fi
 }
 
 ui_docker_usage() {
@@ -1918,6 +2132,14 @@ valid_script_path() {
     done
 }
 
+# systemd 219 没有统一的 --value 支持。只接受完整的 ActiveState 属性。
+unit_active_state() {
+    local result
+    result="$(timeout -k 5 60 systemctl show -p ActiveState "$1")" || return 1
+    [[ "$result" =~ ^ActiveState=([a-z-]+)$ ]] || return 1
+    printf '%s\n' "${BASH_REMATCH[1]}"
+}
+
 # 新建与删除共用单元锁。只回收本次写入的文件，删除时尽量恢复原启用/运行状态。
 finish_unit_transaction() {
     local rc=$? failed=0 ext path
@@ -1926,7 +2148,8 @@ finish_unit_transaction() {
     if (( !done_ok )); then
         if [[ "$operation" == create ]]; then
             if (( enabling )); then
-                timeout -k 5 60 systemctl disable --now "$unit.timer" >/dev/null 2>&1 || failed=1
+                timeout -k 5 60 systemctl stop "$unit.timer" >/dev/null 2>&1 || failed=1
+                timeout -k 5 60 systemctl disable "$unit.timer" >/dev/null 2>&1 || failed=1
             fi
             for ext in timer service; do
                 path="$unit_dir/$unit.$ext"
@@ -1988,6 +2211,7 @@ manage_unit() (
     local operation="$1" id="$2" mode="${3:-}" schedule_value="${4:-}" profile="${5:-}" persistent="${6:-}"
     local unit_dir=/etc/systemd/system unit="$SCHEDULE_UNIT_PREFIX-$id" stage script_path timer_schedule ext path state
     local changed=0 done_ok=0 enabling=0 was_enabled=0 was_active=0
+    local analyze_help verify_units=0
     [[ "$id" =~ ^[0-9]{14}x{0,32}$ ]] || return 1
     acquire_lock "$SCHEDULE_LOCK_FILE" 10 || return 1
     [[ -d "$unit_dir" && ! -L "$unit_dir" && -O "$unit_dir" ]] || { err "systemd 目录异常。"; return 1; }
@@ -1997,13 +2221,22 @@ manage_unit() (
             { err "脚本及上级目录须归 root 所有，且其他用户不可写。"
               info "建议使用 /root/sys-clean.sh。" >&2; return 1; }
         [[ "$profile" =~ ^(safe|deep|docker|safe-docker|deep-docker)$ ]] || return 1
+        analyze_help="$(LC_ALL=C systemd-analyze --help 2>/dev/null)" || return 1
         if [[ "$mode" == interval ]]; then
             [[ "$schedule_value" =~ ^[1-9][0-9]{0,5}(min|h|d)$ && "$persistent" == false ]] || return 1
-            systemd-analyze timespan "$schedule_value" >/dev/null || return 1
+            if grep -Eq '^[[:space:]]*timespan[[:space:]]' <<< "$analyze_help"; then
+                systemd-analyze timespan "$schedule_value" >/dev/null || return 1
+            else
+                verify_units=1
+            fi
             printf -v timer_schedule 'OnActiveSec=%s\nOnUnitActiveSec=%s' "$schedule_value" "$schedule_value"
         else
             [[ "$schedule_value" =~ ^[A-Za-z0-9*:\ -]+$ && "$persistent" == true ]] || return 1
-            systemd-analyze calendar "$schedule_value" >/dev/null || return 1
+            if grep -Eq '^[[:space:]]*calendar[[:space:]]' <<< "$analyze_help"; then
+                systemd-analyze calendar "$schedule_value" >/dev/null || return 1
+            else
+                verify_units=1
+            fi
             if [[ "$schedule_value" =~ ^[0-9]{4}- ]]; then
                 local epoch now
                 epoch="$(date -d "$schedule_value" +%s)" && now="$(date +%s)" && (( epoch > now )) ||
@@ -2033,7 +2266,7 @@ manage_unit() (
         fi
         state="$(timeout -k 5 60 systemctl is-enabled "$unit.timer" 2>/dev/null)" || :
         case "$state" in enabled) was_enabled=1 ;; disabled) ;; *) err "无法确认定时器启用状态。"; return 1 ;; esac
-        state="$(timeout -k 5 60 systemctl show -p ActiveState --value "$unit.timer")" || return 1
+        state="$(unit_active_state "$unit.timer")" || return 1
         case "$state" in active) was_active=1 ;; inactive|failed) ;; *) warn "定时器状态不稳定。"; return 1 ;; esac
     else
         return 1
@@ -2065,20 +2298,25 @@ Description=Linux VPS 系统清理计划 $id
 $timer_schedule
 Persistent=$persistent
 AccuracySec=1s
-RandomizedDelaySec=0
 Unit=$unit.service
 
 [Install]
 WantedBy=timers.target
 EOF
         chmod 0644 "$stage/$unit.service" "$stage/$unit.timer" || return 1
+        # 旧版缺少 timespan 或 calendar 时，在发布前直接验证整组单元文件。
+        if (( verify_units )); then
+            timeout -k 5 60 systemd-analyze verify "$stage/$unit.service" "$stage/$unit.timer" || return 1
+        fi
         changed=1
         for ext in service timer; do
             ln -T -- "$stage/$unit.$ext" "$unit_dir/$unit.$ext" || return 1
         done
         timeout -k 5 60 systemctl daemon-reload || return 1
         enabling=1
-        timeout -k 5 60 systemctl enable --now "$unit.timer" && timeout -k 5 60 systemctl is-active --quiet "$unit.timer" || return 1
+        timeout -k 5 60 systemctl enable "$unit.timer" || return 1
+        timeout -k 5 60 systemctl start "$unit.timer" || return 1
+        timeout -k 5 60 systemctl is-active --quiet "$unit.timer" || return 1
         done_ok=1
         log "已创建并启用定时任务 $id。"
         ui_field "摘要日志" "$SCHEDULE_LOG_DIR/$id.log"
@@ -2088,7 +2326,8 @@ EOF
             ln -T -- "$unit_dir/$unit.$ext" "$stage/$unit.$ext" || return 1
         done
         changed=1
-        timeout -k 5 60 systemctl disable --now "$unit.timer" || { err "未能停用定时器。"; return 1; }
+        timeout -k 5 60 systemctl stop "$unit.timer" &&
+            timeout -k 5 60 systemctl disable "$unit.timer" || { err "未能停用定时器。"; return 1; }
         if schedule_log_task_is_active "$id"; then warn "服务已启动，取消删除。"; return 1; fi
         for ext in timer service; do
             path="$unit_dir/$unit.$ext"
@@ -2291,9 +2530,12 @@ schedule_create() {
         ui_schedule "$calendar"
     fi
     ui_profile "$SCHEDULE_PROFILE"
-    ui_field "系统时区" "$(timedatectl show -p Timezone --value 2>/dev/null || date +%Z)"
+    ui_field "系统时区" "$(timedatectl show -p Timezone 2>/dev/null | sed -n 's/^Timezone=//p' || date +%Z)"
     if [[ "$SCHEDULE_PROFILE" == deep || "$SCHEDULE_PROFILE" == deep-docker ]]; then
         warn "将清空指定系统日志和登录记录，保留软件及插件。"
+        if [[ "$PKG_MANAGER" != apt ]]; then
+            warn "定时深度清理将删除 ${PKG_MANAGER^^} 仓库元数据，请先确认软件源可用。"
+        fi
     fi
     if [[ "$SCHEDULE_PROFILE" == docker || "$SCHEDULE_PROFILE" == *-docker ]]; then
         info "Docker 将清理悬空镜像、当前构建器的未使用缓存和空闲网络。" >&2
@@ -2647,7 +2889,7 @@ schedule_log_task_is_active() {
     local task_id="$1" state
     [[ "$task_id" != manual ]] || return 1
     # Type=oneshot 执行过程中通常显示 activating。状态不明时保留日志。
-    state="$(timeout -k 5 60 systemctl show -p ActiveState --value "$SCHEDULE_UNIT_PREFIX-$task_id.service" 2>/dev/null)" ||
+    state="$(unit_active_state "$SCHEDULE_UNIT_PREFIX-$task_id.service" 2>/dev/null)" ||
         return 0
     case "$state" in inactive|failed) return 1 ;; *) return 0 ;; esac
 }
@@ -2995,15 +3237,17 @@ EOF
     删除任务时输入编号即确认。日志默认一并删除，输入 y 保留，0 取消操作。
     安全清理保留最近 7 天的 systemd 日志、崩溃报告和安装升级残留。
     普通临时文件按本机 systemd-tmpfiles 规则清理。
-    深度清理不限天数，会清空指定的活动日志、登录记录和 APT 软件索引。
+    深度清理不限天数，会清空指定的活动日志及登录记录。
     安装和升级残留按默认路径匹配，计入临时文件，保留正式备份和回滚材料。
-    清理索引后，下次安装或升级软件前请运行 apt-get update。
-    手动深度清理时，卸载多余依赖或 Model Runner 插件会另行确认。
+    Debian / Ubuntu 深度清理包含 APT 索引，安装或升级前请运行 apt-get update。
+    仅 Debian / Ubuntu 手动深度清理可另行确认卸载多余依赖或 Model Runner 插件。
+    CentOS Linux 7 / 8 及 CentOS Stream 8 / 9 / 10 使用 YUM 或 DNF，不卸载软件。
+    CentOS 安全清理保留仓库元数据，深度清理会清除元数据，请先确认软件源可用。
     Docker 清理仅处理悬空镜像、当前构建器的未使用缓存和空闲自定义网络。
     保留所有容器、带标签的镜像和数据卷。仅操作本机默认 Docker 服务。
 
     深度清理保留 Buildx 和 Compose。各类清理共用一把锁。
-    通过 /proc 检查文件占用。Python 3 不可用时，保留需逐项检查的文件。
+    通过 /proc 检查文件占用。Python 3.6 及以上版本不可用时，保留需逐项检查的文件。
 EOF
 }
 
