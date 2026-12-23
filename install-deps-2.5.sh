@@ -1,0 +1,3490 @@
+#!/usr/bin/env bash
+# install-deps.sh  v2.5
+# 检查或补装 ca-certificates、curl、git、python3、Docker Engine 和 Compose ≥ 2。
+# Buildx 为推荐项。运行 bash <脚本文件名> --help 查看用法。
+#
+# 识别范围（按系统实际版本和架构探测，无固定版本白名单）
+#   Debian / Ubuntu    amd64 / arm64 / armhf / ppc64el / s390x
+#   CentOS / Stream    x86_64 / aarch64 / ppc64le / s390x
+# 包源须提供对应版本和架构的签名包。老系统能检查，不保证有可安装的包。
+# 全新安装 Docker 需要 systemd。CentOS 采用 YUM 3 或 DNF 4 原生事务。
+#
+# 安装时只允许新增软件包，不做系统升级，不替换现有 Docker，不修复历史异常。
+# 普通备用源仅在本次运行中临时使用。Debian 11 Security 迁移例外：仅修复对应源条目，原内容暂存于内存，失败时尝试恢复；不创建备份文件。
+# Docker CE 安装成功后持久化其官方仓库与已验证密钥；不覆盖用户已有配置。
+# 不关闭签名检查、防火墙或 SELinux。
+# 不删除容器、镜像或卷。新装 Docker 会启用开机启动，已有服务只在需要时启动。
+# 退出码  0 必需项通过  /  1 执行失败  /  2 仅检查时有必需项未通过
+
+if [ -z "${BASH_VERSION:-}" ]; then
+    printf '%s\n' '请使用 bash 运行此脚本。' >&2
+    exit 1
+fi
+if (( BASH_VERSINFO[0] < 4 )); then
+    printf '%s\n' '需要 Bash 4 或更高版本。' >&2
+    exit 1
+fi
+set -Eeuo pipefail
+
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin:/usr/local/sbin:/usr/local/bin
+export LC_ALL=C
+export SYSTEMD_PAGER=cat
+
+unset CDPATH BASH_ENV ENV APT_CONFIG
+unset PYTHONPATH PYTHONHOME GLOBIGNORE PYTHONSTARTUP PYTHONINSPECT
+export PYTHONNOUSERSITE=1
+
+unset DOCKER_CONTEXT DOCKER_TLS DOCKER_TLS_VERIFY
+unset DOCKER_CERT_PATH DOCKER_API_VERSION
+
+export DOCKER_HOST=unix:///var/run/docker.sock
+
+umask 022
+
+readonly SCRIPT_VERSION="2.5"
+readonly SCRIPT_NAME="install-deps.sh"
+LOCK_FILE=""
+
+readonly DOCKER_APT_FPR="9DC858229FC7DD38854AE2D88D81803C0EBFCD88"
+readonly DOCKER_RPM_FPR="060A61C51B558A7F742B77AAC52FEB6B621E9F35"
+
+readonly DOCKER_RPM_BASE="https://download.docker.com/linux/centos"
+
+# ── 全局状态 ──────────────────────────────────
+
+CHECK_ONLY=0
+ARCHIVE=0
+UI_COLS=64
+UI_COLOR=0
+OPTIONAL=0
+IN_TRANSACTION=0
+BASE_ERRORS=0
+BASE_UNKNOWN=0
+DOCKER_SOURCE=""
+APT_VERSION=""
+BASE_PACKAGES=(ca-certificates curl git python3)
+VERBOSE="${INSTALL_DEPS_VERBOSE:-0}"
+
+OS_ID=""
+OS_VERSION=""
+OS_MAJOR=""
+OS_VARIANT=""
+OS_CODENAME=""
+OS_PRETTY=""
+OS_FAMILY=""
+ARCH=""
+PKG_MANAGER=""
+
+WORK_DIR=""
+LOG_FILE=""
+
+INSTALL_COUNT=0
+ERROR_COUNT=0
+WARNING_COUNT=0
+
+SOURCE_MODE="未使用"
+
+APT_READY=0
+APT_UPDATED=0
+APT_DOCKER_READY=0
+APT_TEMP_DIR=""
+APT_GUARD_DIR=""
+
+RPM_READY=0
+RPM_DOCKER_READY=0
+RPM_USE_VAULT=0
+RPM_PYTHON=""
+RPM_HELPER=""
+RPM_REPO_DIR=""
+RPM_CACHE_DIR=""
+RPM_AUDIT_STATUS="未检查"
+RPM_AUDIT_COUNT=0
+RPM_AUDIT_AVAILABLE=0
+
+DOCKER_FRESH=0
+DOCKER_STARTED=0
+DOCKER_AVAILABLE=0
+DOCKER_RUNNING=0
+DOCKER_CLIENT_VERSION=""
+DOCKER_SERVER_VERSION=""
+
+COMPOSE_VERSION=""
+COMPOSE_STATE="unchecked"
+
+BUILDX_VERSION=""
+BUILDX_STATE="unchecked"
+BUILDX_DETAIL=""
+BUILDX_WARNED=0
+
+VERIFIED_VERSION=""
+
+MISSING_PACKAGES=()
+DOCKER_PACKAGES=()
+
+APT_BASE_OPTIONS=(
+    -o "Acquire::Retries=3"
+    -o "Acquire::http::Timeout=30"
+    -o "Acquire::https::Timeout=30"
+    -o "Dpkg::Use-Pty=0"
+    -o "DPkg::Lock::Timeout=120"
+    -o "APT::Color=0"
+    -o "APT::Get::Assume-Yes=false"
+    -o "Acquire::AllowWeakRepositories=false"
+    -o "Acquire::https::Verify-Peer=true"
+    -o "Acquire::https::Verify-Host=true"
+    -o "APT::Get::AllowUnauthenticated=false"
+    -o "APT::Get::allow-downgrades=false"
+    -o "APT::Get::allow-change-held-packages=false"
+    -o "Acquire::AllowInsecureRepositories=false"
+    -o "Acquire::AllowDowngradeToInsecureRepositories=false"
+)
+
+APT_OPTIONS=("${APT_BASE_OPTIONS[@]}")
+
+# ── 终端输出与日志 ──────────────────────────────────
+
+init_ui() {
+    local cols="${COLUMNS:-}"
+    if [[ -t 1 && ! "$cols" =~ ^[1-9][0-9]{1,3}$ ]]; then
+        cols="$(tput cols 2>/dev/null)" || cols=""
+    fi
+    if [[ "$cols" =~ ^[1-9][0-9]{1,3}$ ]] && (( cols < 66 )); then
+        UI_COLS=$((cols - 2))
+        if (( UI_COLS < 20 )); then UI_COLS=20; fi
+    fi
+    if [[ -n "${TERM:-}" && "$TERM" != dumb && ! ${NO_COLOR+x} ]]; then
+        UI_COLOR=1
+    fi
+}
+
+# LC_ALL=C 用于稳定解析包管理器输出。按 UTF-8 字节分组，避免切断中文字符。
+# 仅终端在窄屏时折行，重定向和日志保留完整一行。
+ui_text() {
+    local msg="$1" indent="$2" width=$((UI_COLS + 2 - $2))
+    if [[ ! -t 1 ]] || (( ${#msg} <= width )); then
+        printf '%s\n' "$msg"
+        return
+    fi
+    awk -v width="$width" -v pad="$indent" '
+        function flush(  i) {
+            if (buf == "") return
+            if (used && used+size>width) {printf "\n%*s",pad,""; used=0}
+            for (i=1; i<=length(buf); i++) {
+                if (used>=width) {printf "\n%*s",pad,""; used=0}
+                printf "%s",substr(buf,i,1)
+                used++
+            }
+            buf=""; size=0
+        }
+        {
+            for(i=1;i<=length($0);i+=n) {
+                c=substr($0,i,1)
+                n=(c<"\200"?1:(c<"\340"?2:(c<"\360"?3:4)))
+                if (n==1 && c!=" ") {buf=buf c; size++; continue}
+                flush()
+                if (c==" " && (!used || used>=width)) continue
+                w=(n>=3?2:1)
+                if (used+w>width) {printf "\n%*s",pad,""; used=0}
+                printf "%s",substr($0,i,n)
+                used+=w
+            }
+            flush(); print ""; used=0
+        }
+    ' <<< "$msg"
+}
+
+ui_paint() {
+    if (( UI_COLOR )) && [[ -t 1 ]]; then
+        printf '\033[%sm%s\033[0m' "$1" "$2"
+    else
+        printf '%s' "$2"
+    fi
+}
+
+ui_rule() {
+    local rule
+    printf -v rule '%*s' "$UI_COLS" ''
+    printf '  '
+    ui_paint '2' "${rule// /-}"
+    printf '\n'
+}
+
+ui_title() {
+    printf '\n  '
+    ui_paint '1;36' "$1"
+    if [[ -n "${2:-}" ]]; then printf '  %s' "$2"; fi
+    printf '\n'
+    ui_rule
+}
+
+# 帮助菜单分区标题，与主界面的分区层级保持一致。
+ui_section() {
+    printf '\n  '
+    ui_paint '1' "$1"
+    printf '\n'
+}
+
+ui_step() {
+    if [[ -n "$LOG_FILE" ]]; then log_message "[$1/5] $2"; fi
+    printf '\n  '
+    ui_paint '1;36' "[$1/5]"
+    printf '  '
+    ui_paint '1' "$2"
+    printf '\n'
+}
+
+# 第一列固定为 16 个显示单元，标签仅使用 ASCII 和汉字。
+ui_field() {
+    local label="$1" value="$2" color="${3:-0}" ascii gap
+    ascii="${label//[![:ascii:]]/}"
+    gap=$((16 - ${#ascii} - (${#label} - ${#ascii}) * 2 / 3))
+    if (( gap < 1 )); then gap=1; fi
+    if (( UI_COLS < 36 && ${#value} > UI_COLS - 16 )); then
+        printf '  %s\n    ' "$label"
+        ui_text "$value" 4
+        return 0
+    fi
+    printf '  %s%*s' "$label" "$gap" ''
+    if [[ "$color" != 0 ]] && (( ${#value} <= UI_COLS - 16 )); then
+        ui_paint "$color" "$value"
+        printf '\n'
+    else
+        ui_text "$value" 18
+    fi
+}
+
+ui_line() {
+    if [[ -n "$LOG_FILE" ]]; then
+        printf '[%s] %s\n' "$2" "$3" >> "$LOG_FILE" || :
+    fi
+    printf '  '
+    ui_paint "$1" "[$2]"
+    printf '  '
+    ui_text "$3" 10
+}
+
+info()      { ui_line 36 提示 "$*"; }
+ok()        { ui_line '1;32' 通过 "$*"; }
+installed() { ui_line 32 就绪 "$*"; }
+missing()   { ui_line 33 缺少 "$*"; }
+err()       { ui_line '1;31' 失败 "$*" >&2; }
+warn() {
+    WARNING_COUNT=$((WARNING_COUNT + 1))
+    ui_line '1;33' 注意 "$*" >&2
+}
+die() {
+    err "$*"
+    exit 1
+}
+record_failure() {
+    ERROR_COUNT=$((ERROR_COUNT + 1))
+    err "$*"
+}
+# shellcheck disable=SC2329  # ERR 信号处理函数
+on_error() {
+    err "执行异常（状态码 $1，第 $2 行，函数 $3）。"
+    exit 1
+}
+
+log_message() {
+    [[ -n "$LOG_FILE" ]] || return 0
+    printf '[%s] %s\n' \
+        "$(date '+%Y-%m-%d %H:%M:%S')" \
+        "$*" >> "$LOG_FILE"
+}
+
+show_error_log() {
+    local file="$1"
+    [[ -s "$file" ]] || return 0
+    printf '\n' >&2
+    tail -n 25 "$file" |
+        sed 's/^/          /' >&2
+    printf '\n' >&2
+}
+
+run_logged() {
+    local description="$1"
+    shift
+    local output
+    local rc=0
+    output="$(mktemp "$WORK_DIR/output.XXXXXXXX")" ||
+        die "无法创建命令输出文件。"
+    log_message "$description"
+    "$@" > "$output" 2>&1 || rc=$?
+    cat "$output" >> "$LOG_FILE" ||
+        die "无法写入详细运行日志。"
+    if (( VERBOSE )); then
+        cat "$output"
+    elif (( rc != 0 )); then
+        show_error_log "$output"
+    fi
+    rm -f -- "$output"
+    return "$rc"
+}
+
+# ── 基础函数 ──────────────────────────────────
+
+command_exists() {
+    command -v "$1" >/dev/null 2>&1
+}
+
+is_systemd() {
+    [[ -d /run/systemd/system ]] &&
+        command_exists systemctl
+}
+
+validate_root_dir() {
+    local dir="$1"
+    local owner mode
+    [[ -d "$dir" && ! -L "$dir" ]] ||
+        die "目录不存在或为符号链接（$dir）"
+    owner="$(stat -c '%u' -- "$dir")" ||
+        die "无法检查目录所有者（$dir）"
+    mode="$(stat -c '%a' -- "$dir")" ||
+        die "无法检查目录权限（$dir）"
+    [[ "$owner" == "0" &&
+       "$mode" =~ ^[0-7]{3,4}$ ]] ||
+        die "目录权限或所有者异常（$dir）"
+    (( (8#$mode & 0022) == 0 )) ||
+        die "目录允许非 root 用户写入（$dir）"
+}
+
+validate_root_file() {
+    local file="$1"
+    local owner mode
+    [[ -f "$file" && ! -L "$file" ]] ||
+        die "文件不是普通文件（$file）"
+    owner="$(stat -c '%u' -- "$file")" ||
+        die "无法检查文件所有者（$file）"
+    mode="$(stat -c '%a' -- "$file")" ||
+        die "无法检查文件权限（$file）"
+    [[ "$owner" == "0" &&
+       "$mode" =~ ^[0-7]{3,4}$ ]] ||
+        die "文件权限或所有者异常（$file）"
+    (( (8#$mode & 0022) == 0 )) ||
+        die "文件允许非 root 用户写入（$file）"
+}
+
+# shellcheck disable=SC2329  # EXIT 信号处理函数
+cleanup() {
+    local rc=$?
+    local tmp
+    trap - ERR EXIT
+    trap '' INT TERM HUP
+    set +e
+    for tmp in "$APT_GUARD_DIR" "$APT_TEMP_DIR" "$WORK_DIR"; do
+        if [[ -n "$tmp" && -d "$tmp" && ! -L "$tmp" ]]; then
+            rm -rf --one-file-system -- "$tmp" ||
+                warn "临时目录清理失败（$tmp）"
+        fi
+    done
+    if [[ -n "$LOG_FILE" && -f "$LOG_FILE" ]]; then
+        if (( rc != 0 || VERBOSE )); then
+            printf '\n' >&2
+            ui_field "详细日志" "$LOG_FILE" >&2
+        else
+            rm -f -- "$LOG_FILE"
+        fi
+    fi
+    exit "$rc"
+}
+
+show_help() {
+    local filename="${0##*/}"
+    ui_title "系统依赖检查与安装" "v$SCRIPT_VERSION"
+    ui_section "用法"
+    ui_field '仅检查' "bash $filename --check"
+    ui_field '检查并补装' "sudo bash $filename [选项]"
+    ui_section "选项"
+    ui_field '-c, --check' '仅检查，不安装软件或启动服务'
+    ui_field '-v, --verbose' '显示命令输出并保留详细日志'
+    ui_field '    --archive' '本次运行临时使用 Debian / Ubuntu 官方归档备用源'
+    ui_field '-h, --help' '显示帮助'
+    ui_field '-V, --version' '显示版本'
+    ui_section "系统与架构"
+    ui_field 'Debian / Ubuntu' 'amd64 / arm64 / armhf / ppc64el / s390x'
+    ui_field 'CentOS / Stream' 'x86_64 / aarch64 / ppc64le / s390x'
+    ui_section "依赖与安装条件"
+    ui_field '基础依赖' 'ca-certificates、curl、git、python3'
+    ui_field '容器环境' 'Docker Engine、Compose 2 及以上版本'
+    ui_field '推荐插件' 'Buildx'
+    ui_field '新装引擎' '需要 systemd 和对应版本、架构的签名包'
+    ui_field '服务管理' '按需启动 Docker，仅新装时启用开机启动'
+    ui_field 'CentOS 7 / 8' '临时使用 Vault 源，归档包可能缺少安全更新'
+    ui_field '版本限制' '按版本和架构查包，缺少签名包时停止自动安装'
+    ui_section "环境变量"
+    ui_field 'NO_COLOR' '设置后关闭颜色'
+    ui_field '详细日志' 'INSTALL_DEPS_VERBOSE=1'
+    ui_field 'Debian 11 归档' '兼容 DEBIAN11_ARCHIVE=1'
+    ui_section "退出码"
+    ui_field '0 / 1 / 2' '必需项通过 / 执行失败 / 仅检查时未通过'
+    printf '\n'
+}
+
+parse_args() {
+    while (( $# )); do
+        case "$1" in
+            -c|--check) CHECK_ONLY=1 ;;
+            -v|--verbose) VERBOSE=1 ;;
+            --archive) ARCHIVE=1 ;;
+            -h|--help) show_help; exit 0 ;;
+            -V|--version) printf '%s %s\n' "$SCRIPT_NAME" "$SCRIPT_VERSION"; exit 0 ;;
+            *) die "未知参数 $1，请用 --help 查看用法。" ;;
+        esac
+        shift
+    done
+    [[ "$VERBOSE" == 0 || "$VERBOSE" == 1 ]] ||
+        die "INSTALL_DEPS_VERBOSE 只能设置为 0 或 1。"
+    [[ "${DEBIAN11_ARCHIVE:-0}" == 0 || "${DEBIAN11_ARCHIVE:-0}" == 1 ]] ||
+        die "DEBIAN11_ARCHIVE 只能设置为 0 或 1。"
+}
+
+acquire_lock() {
+    local runtime=/run
+    if [[ ! -d "$runtime" ]]; then runtime=/var/run; fi
+    validate_root_dir "$runtime"
+    LOCK_FILE="$runtime/install-deps.lock"
+    if [[ -L "$LOCK_FILE" || ( -e "$LOCK_FILE" && ! -f "$LOCK_FILE" ) ]]; then
+        die "安装锁路径异常 $LOCK_FILE"
+    fi
+    if [[ -f "$LOCK_FILE" ]]; then
+        validate_root_file "$LOCK_FILE"
+        [[ "$(stat -c '%h' -- "$LOCK_FILE")" == 1 ]] ||
+            die "安装锁存在异常硬链接。"
+    fi
+    if ! { exec 9>>"$LOCK_FILE"; } 2>/dev/null; then
+        die "无法创建安装锁。"
+    fi
+    flock -w 120 9 || die "等待安装锁超时，请确认其他安装任务是否已结束。"
+}
+
+init_environment() {
+    local required
+    for required in awk grep sed chmod mktemp timeout cat mkdir rm tail date; do
+        command_exists "$required" || die "缺少命令 $required。"
+    done
+    if (( !CHECK_ONLY )); then
+        for required in stat flock cp basename sleep; do
+            command_exists "$required" || die "缺少安装命令 $required。"
+        done
+        acquire_lock
+    fi
+    WORK_DIR="$(mktemp -d /var/tmp/install-deps.XXXXXXXX)" ||
+        die "无法创建临时工作目录。"
+    LOG_FILE="$(mktemp /var/tmp/install-deps.XXXXXXXX.log)" ||
+        die "无法创建运行日志。"
+    chmod 0700 "$WORK_DIR"
+    chmod 0600 "$LOG_FILE"
+    log_message "$SCRIPT_NAME v$SCRIPT_VERSION"
+}
+
+# ── 系统与架构识别 ──────────────────────────────────
+
+# 只取识别所需字段，不把发行版文件当成脚本执行。
+read_os_fields() {
+    local file="$1" key value
+    while IFS='=' read -r key value || [[ -n "$key" ]]; do
+        value="${value%$'\r'}"
+        case "$value" in
+            \"*\") value="${value:1:${#value}-2}" ;;
+            \'*\') value="${value:1:${#value}-2}" ;;
+        esac
+        case "$key" in
+            ID|DISTRIB_ID) OS_ID="${value,,}" ;;
+            VERSION_ID|DISTRIB_RELEASE) OS_VERSION="$value" ;;
+            VERSION_CODENAME|DISTRIB_CODENAME) OS_CODENAME="$value" ;;
+            UBUNTU_CODENAME) ubuntu_code="$value" ;;
+            NAME) os_name="$value" ;;
+            VARIANT_ID) variant_id="$value" ;;
+            PRETTY_NAME|DISTRIB_DESCRIPTION) OS_PRETTY="$value" ;;
+        esac
+    done < "$file"
+}
+
+# 仅用来补齐旧镜像缺失的代号，并核对已知版本，不限制新版本。
+release_codename() {
+    local key="$OS_VERSION"
+    if [[ "$OS_ID" == debian ]]; then
+        key="$OS_MAJOR"
+    elif [[ "$key" =~ ^([0-9]+\.[0-9]+)\. ]]; then
+        key="${BASH_REMATCH[1]}"
+    fi
+    case "$OS_ID:$key" in
+        debian:5) echo lenny ;;       debian:6) echo squeeze ;;
+        debian:7) echo wheezy ;;      debian:8) echo jessie ;;
+        debian:9) echo stretch ;;     debian:10) echo buster ;;
+        debian:11) echo bullseye ;;   debian:12) echo bookworm ;;
+        debian:13) echo trixie ;;     debian:14) echo forky ;;
+        ubuntu:10.04) echo lucid ;;   ubuntu:10.10) echo maverick ;;
+        ubuntu:11.04) echo natty ;;   ubuntu:11.10) echo oneiric ;;
+        ubuntu:12.04) echo precise ;; ubuntu:12.10) echo quantal ;;
+        ubuntu:13.04) echo raring ;;  ubuntu:13.10) echo saucy ;;
+        ubuntu:14.04) echo trusty ;;  ubuntu:14.10) echo utopic ;;
+        ubuntu:15.04) echo vivid ;;   ubuntu:15.10) echo wily ;;
+        ubuntu:16.04) echo xenial ;;  ubuntu:16.10) echo yakkety ;;
+        ubuntu:17.04) echo zesty ;;   ubuntu:17.10) echo artful ;;
+        ubuntu:18.04) echo bionic ;;  ubuntu:18.10) echo cosmic ;;
+        ubuntu:19.04) echo disco ;;   ubuntu:19.10) echo eoan ;;
+        ubuntu:20.04) echo focal ;;   ubuntu:20.10) echo groovy ;;
+        ubuntu:21.04) echo hirsute ;; ubuntu:21.10) echo impish ;;
+        ubuntu:22.04) echo jammy ;;   ubuntu:22.10) echo kinetic ;;
+        ubuntu:23.04) echo lunar ;;   ubuntu:23.10) echo mantic ;;
+        ubuntu:24.04) echo noble ;;   ubuntu:24.10) echo oracular ;;
+        ubuntu:25.04) echo plucky ;;  ubuntu:25.10) echo questing ;;
+        ubuntu:26.04) echo resolute ;; ubuntu:26.10) echo stonking ;;
+        *)
+            if [[ -n "$key" && -r "/usr/share/distro-info/$OS_ID.csv" ]]; then
+                awk -F, -v key="$key" '
+                    NR > 1 {sub(/ LTS$/, "", $1)}
+                    $1==key && $3 ~ /^[a-z][a-z0-9-]*$/ {print $3; exit}
+                ' "/usr/share/distro-info/$OS_ID.csv"
+            fi
+            ;;
+    esac
+}
+
+detect_os() {
+    local required known release_text="" file ubuntu_code="" os_name="" variant_id=""
+    OS_ID="" OS_VERSION="" OS_CODENAME="" OS_PRETTY="" RPM_USE_VAULT=0
+    for file in /etc/os-release /usr/lib/os-release /etc/lsb-release; do
+        [[ -r "$file" ]] || continue
+        read_os_fields "$file"
+        [[ -z "$OS_ID" ]] || break
+    done
+    for file in /etc/centos-release /etc/redhat-release; do
+        if [[ -r "$file" ]]; then
+            release_text="$(<"$file")"
+            break
+        fi
+    done
+    if [[ -z "$OS_ID" && "$release_text" == CentOS* ]]; then
+        OS_ID=centos
+    elif [[ -z "$OS_ID" && -r /etc/debian_version && -z "$release_text" ]]; then
+        OS_ID=debian
+    fi
+    if [[ "$OS_ID" == debian && -z "$OS_VERSION" && -r /etc/debian_version ]]; then
+        file="$(</etc/debian_version)"
+        if [[ "$file" =~ ^[0-9]+(\.[0-9]+)*$ ]]; then
+            OS_VERSION="$file"
+        elif [[ -z "$OS_CODENAME" && "$file" =~ ^([a-z]+)\/sid$ ]]; then
+            OS_CODENAME="${BASH_REMATCH[1]}"
+        fi
+    elif [[ "$OS_ID" == ubuntu ]]; then
+        OS_CODENAME="${OS_CODENAME:-$ubuntu_code}"
+    elif [[ "$OS_ID" == centos && "$release_text" == CentOS* ]]; then
+        OS_PRETTY="${OS_PRETTY:-$release_text}"
+        if [[ -z "$OS_VERSION" && "$release_text" =~ release[[:space:]]+([0-9.]+) ]]; then
+            OS_VERSION="${BASH_REMATCH[1]}"
+        fi
+    fi
+    OS_MAJOR="${OS_VERSION%%.*}"
+    OS_PRETTY="${OS_PRETTY:-${os_name:-${OS_ID:-未知系统}} ${OS_VERSION:-$OS_CODENAME}}"
+    [[ "$OS_PRETTY" != *[[:cntrl:]]* ]] || die "系统名称含有异常字符。"
+    [[ -z "$OS_VERSION" || "$OS_VERSION" =~ ^[1-9][0-9]*(\.[0-9]+)*$ ]] ||
+        die "无法确认系统版本号，请检查 os-release。"
+    case "$OS_ID" in
+        debian|ubuntu)
+            OS_FAMILY=deb
+            OS_VARIANT="$OS_ID"
+            PKG_MANAGER=APT
+            known="$(release_codename)"
+            OS_CODENAME="${OS_CODENAME:-$known}"
+            if [[ -n "$known" && "$known" != "$OS_CODENAME" ]]; then
+                die "系统版本 $OS_VERSION 与代号 $OS_CODENAME 不匹配，应为 $known。"
+            fi
+            [[ -z "$OS_CODENAME" || "$OS_CODENAME" =~ ^[a-z][a-z0-9-]*$ ]] ||
+                die "发行代号格式异常，请检查 os-release。"
+            if [[ "$OS_ID:$OS_MAJOR" == debian:11 && "${DEBIAN11_ARCHIVE:-0}" == 1 ]]; then
+                ARCHIVE=1
+            fi
+            for required in dpkg dpkg-query apt-get; do
+                command_exists "$required" || die "缺少包管理命令 $required。"
+            done
+            ARCH="$(dpkg --print-architecture)" || die "无法识别 dpkg 架构。"
+            case "$ARCH" in
+                amd64|arm64|armhf|ppc64el|s390x) ;;
+                *) die "Debian / Ubuntu 暂不支持架构 $ARCH。" ;;
+            esac
+            ;;
+        centos)
+            OS_FAMILY=rpm
+            [[ -n "$OS_MAJOR" ]] || die "无法确认 CentOS 主版本。"
+            if [[ "$os_name $OS_PRETTY $release_text" == *Stream* || "$variant_id" == stream ]]; then
+                OS_VARIANT=centos-stream
+            else
+                OS_VARIANT=centos-linux
+            fi
+            if (( OS_MAJOR <= 7 )); then PKG_MANAGER=YUM; else PKG_MANAGER=DNF; fi
+            if [[ "$OS_MAJOR" == 7 || "$OS_MAJOR" == 8 ]]; then RPM_USE_VAULT=1; fi
+            command_exists rpm || die "缺少 rpm 命令。"
+            command_exists sort || die "缺少 sort 命令。"
+            ARCH="$(rpm --eval '%{_arch}')" || die "无法识别 RPM 架构。"
+            case "$ARCH" in
+                x86_64|aarch64|ppc64le|s390x) ;;
+                *) die "CentOS 暂不支持架构 $ARCH。" ;;
+            esac
+            if (( ARCHIVE && !CHECK_ONLY )); then
+                die "--archive 用于 Debian 和 Ubuntu，CentOS 会自动选择软件源。"
+            fi
+            ;;
+        *) die "无法识别为 Debian、Ubuntu 或 CentOS（$OS_PRETTY）。" ;;
+    esac
+}
+
+# ── 软件包状态与依赖检查 ──────────────────────────────────
+
+deb_pkg_installed() {
+    local package="$1"
+    local status rc
+    if status="$(
+        dpkg-query -W \
+            -f='${Status}\n' \
+            "$package" 2>/dev/null
+    )"; then
+        [[ -n "$status" ]] ||
+            die "无法确认 $package 的安装状态。"
+        grep -Eq '^(hold|install) ok installed$' <<< "$status"
+    else
+        rc=$?
+        (( rc == 1 )) ||
+            die "dpkg-query 无法查询 $package。"
+        return 1
+    fi
+}
+
+rpm_pkg_installed() {
+    local package="$1"
+    local result rc
+    if result="$(
+        rpm -q --qf '%{NAME}\n' "$package" 2>&1
+    )"; then
+        grep -Fxq -- "$package" <<< "$result" ||
+            die "RPM 返回的 $package 状态异常。"
+        return 0
+    else
+        rc=$?
+        if (( rc == 1 )) &&
+            [[ "$result" == "package $package is not installed" ]]; then
+            return 1
+        fi
+        log_message "$result"
+        die "RPM 无法查询 $package。"
+    fi
+}
+
+pkg_installed() {
+    if [[ "$OS_FAMILY" == "deb" ]]; then
+        deb_pkg_installed "$1"
+    else
+        rpm_pkg_installed "$1"
+    fi
+}
+
+base_pkg_installed() {
+    local package="$1"
+    local path owner
+    if pkg_installed "$package"; then
+        return 0
+    fi
+    if [[ "$OS_FAMILY" != "rpm" ]]; then
+        return 1
+    fi
+    case "$package" in
+        curl)
+            if pkg_installed curl-minimal &&
+                command_exists curl; then
+                return 0
+            fi
+            ;;
+        git)
+            if pkg_installed git-core &&
+                command_exists git; then
+                return 0
+            fi
+            ;;
+        python3)
+            if [[ "$OS_MAJOR" == 8 ]] && pkg_installed python36 && command_exists python3; then
+                return 0
+            fi
+            if command_exists python3; then
+                path="$(command -v python3)"
+                if owner="$(
+                    rpm -qf --qf '%{NAME}' "$path" 2>/dev/null
+                )"; then
+                    if [[ "$owner" =~ ^python3([.0-9-].*)?$ ]]; then
+                        return 0
+                    fi
+                fi
+            fi
+            ;;
+    esac
+    return 1
+}
+
+base_command_valid() {
+    local package="$1"
+    case "$package" in
+        ca-certificates)
+            if [[ "$OS_FAMILY" == deb ]]; then
+                [[ -r /etc/ssl/certs/ca-certificates.crt && -s /etc/ssl/certs/ca-certificates.crt ]]
+            else
+                [[ -r /etc/pki/tls/certs/ca-bundle.crt && -s /etc/pki/tls/certs/ca-bundle.crt ]]
+            fi
+            ;;
+        curl)
+            timeout -k 2 10 curl -q --version >/dev/null 2>&1
+            ;;
+        git)
+            timeout -k 2 10 git --version >/dev/null 2>&1
+            ;;
+        python3)
+            timeout -k 2 10 python3 -Es -c \
+                'import sys; sys.exit(0 if sys.version_info[0] == 3 else 1)' \
+                >/dev/null 2>&1
+            ;;
+        *)
+            return 1
+            ;;
+    esac
+}
+
+# ── APT 数据库检查 ──────────────────────────────────
+
+apt_get() {
+    DEBIAN_FRONTEND=noninteractive \
+    APT_LISTCHANGES_FRONTEND=none \
+        apt-get "${APT_OPTIONS[@]}" "$@"
+}
+
+apt_cache() {
+    apt-cache "${APT_OPTIONS[@]}" "$@"
+}
+
+check_dpkg_state() {
+    local output
+    if ! output="$(dpkg --audit 2>&1)"; then
+        log_message "$output"
+        return 1
+    fi
+    if [[ -n "$output" ]]; then
+        printf '%s\n' "$output" >> "$LOG_FILE"
+        if awk '
+            /^[[:space:]]*$/ { next }
+            /^dpkg: warning: parsing file .*status[^/]*([, ]|$)/ {
+                warning=1
+                in_warning=1
+                next
+            }
+            in_warning && /^[[:space:]]+/ {
+                next
+            }
+            {
+                unknown=1
+            }
+            END {
+                exit !(warning && !unknown)
+            }
+        ' <<< "$output"; then
+            warn "dpkg 报告数据库解析警告，请适时检查。"
+        else
+            if (( VERBOSE )); then
+                printf '%s\n' "$output" >&2
+            fi
+            return 1
+        fi
+    fi
+    # 仅核查已安装包。无效或过期的第三方源不应阻止本地检查。
+    local opts=(-o "Dir::Etc::sourcelist=$WORK_DIR/empty.list"
+        -o Dir::Etc::sourceparts=- -o Dir::Cache::pkgcache= -o Dir::Cache::srcpkgcache=)
+    : > "$WORK_DIR/empty.list" || return 1
+    if (( CHECK_ONLY )); then opts+=(-o Debug::NoLocking=true); fi
+    run_logged "APT 依赖关系检查" apt_get "${opts[@]}" check </dev/null
+}
+
+check_rpm_database() {
+    if ! rpm -qa --qf '%{NAME}\n' \
+        > "$WORK_DIR/rpm-packages" \
+        2>> "$LOG_FILE"; then
+        return 1
+    fi
+    [[ -s "$WORK_DIR/rpm-packages" ]]
+}
+
+rpm_audit_snapshot() (
+    local destination="$1"
+    local raw="" normalized=""
+    local rc=0
+    trap 'rm -f -- "${raw:-}" "${normalized:-}"' EXIT
+    raw="$(mktemp "$WORK_DIR/rpm-audit.XXXXXXXX")" ||
+        return 1
+    normalized="$(mktemp "$WORK_DIR/rpm-normalized.XXXXXXXX")" || {
+        rm -f -- "$raw"
+        return 1
+    }
+    local cache_opt=("--setopt=cachedir=$WORK_DIR/rpm-audit-cache")
+    if [[ "$PKG_MANAGER" == "YUM" ]]; then
+        yum \
+            -q \
+            "${cache_opt[@]}" --noplugins \
+            --disablerepo='*' \
+            check > "$raw" 2>&1 || rc=$?
+    else
+        dnf \
+            -q \
+            "${cache_opt[@]}" --noplugins \
+            --disablerepo='*' \
+            check > "$raw" 2>&1 || rc=$?
+    fi
+    cat "$raw" >> "$LOG_FILE" || return 1
+    if (( VERBOSE )); then
+        cat "$raw"
+    fi
+    # 保留诊断记录，不针对特定 VPS 或内核过滤异常。
+    # 正常汇总、表头及空行不参与安装前后的对比。
+    awk '
+        /^[[:space:]]*$/ {
+            next
+        }
+        /^\*\* Found [0-9]+ pre-existing rpmdb problem/ {
+            next
+        }
+        /^Error: Check discovered [0-9]+ problem/ {
+            next
+        }
+        /^Check discovered [0-9]+ problem/ {
+            next
+        }
+        /^Error: check / {
+            next
+        }
+        /^Error: check$/ {
+            next
+        }
+        /^Loaded plugins:/ {
+            next
+        }
+        {
+            sub(/^[[:space:]]+/, "")
+            sub(/[[:space:]]+$/, "")
+            print
+        }
+    ' "$raw" > "$normalized" || return 1
+    # 明确的数据库、程序、驱动或配置错误不能当作历史警告。
+    if grep -Eiq \
+        'Traceback|rpmdb.*failed|database disk image is malformed|cannot open Packages|cannot open.*database|failed to load|no such option|unknown argument|command not found|segmentation fault|permission denied|input/output error' \
+        "$raw"; then
+        if (( !VERBOSE )); then
+            show_error_log "$raw"
+        fi
+        return 1
+    fi
+    if (( rc != 0 )); then
+        (( rc == 1 )) || return 1
+        [[ -s "$normalized" ]] || return 1
+        # 在检查失败时，只认可已识别的软件包一致性诊断。
+        # 遇到未知程序错误拒绝继续自动安装。
+        if ! grep -Eiq \
+            'duplicate|missing requires|missing requirement|installed conflicts|conflicts with|obsoletes|nothing provides|requires .*but none|missing provides' \
+            "$normalized"; then
+            return 1
+        fi
+    fi
+    sort -u "$normalized" > "$destination" ||
+        return 1
+    return 0
+)
+
+initial_rpm_audit() {
+    local snapshot="$WORK_DIR/rpm-audit.initial"
+    if rpm_audit_snapshot "$snapshot"; then
+        RPM_AUDIT_AVAILABLE=1
+        RPM_AUDIT_COUNT="$(
+            awk 'END {print NR+0}' "$snapshot"
+        )"
+        if (( RPM_AUDIT_COUNT > 0 )); then
+            RPM_AUDIT_STATUS="已有 $RPM_AUDIT_COUNT 条诊断记录"
+            warn "系统存在 $RPM_AUDIT_COUNT 条已有的软件包诊断记录，本次不做修复。"
+        else
+            RPM_AUDIT_STATUS="未发现异常"
+        fi
+    else
+        RPM_AUDIT_AVAILABLE=0
+        RPM_AUDIT_STATUS="无法完整检查"
+        warn "未能核实 RPM 依赖关系，无法安全补装软件。"
+    fi
+}
+
+compare_rpm_audit() {
+    local before="$1"
+    local after="$2"
+    local added="$WORK_DIR/rpm-audit.added"
+    comm -13 "$before" "$after" > "$added" ||
+        die "无法对比 RPM 安装前后的依赖状态。"
+    if [[ -s "$added" ]]; then
+        cat "$added" >> "$LOG_FILE"
+        show_error_log "$added"
+        die "安装后检测到新增的软件包诊断记录，已停止后续操作。"
+    fi
+}
+
+# ── APT 临时软件源 ──────────────────────────────────
+
+write_apt_archive() {
+    local base suite security keyring opts
+    suite="$OS_CODENAME"
+    [[ -n "$suite" ]] || die "缺少可靠的发行代号，无法选择归档源。"
+    keyring="/usr/share/keyrings/${OS_ID}-archive-keyring.gpg"
+    [[ -s "$keyring" ]] || die "缺少 $OS_ID 的官方归档密钥环。"
+    opts="arch=$ARCH signed-by=$keyring check-valid-until=no"
+    if [[ "$OS_ID" == debian ]]; then
+        [[ -n "$OS_MAJOR" ]] || die "无法确定 Debian 归档版本。"
+        base=http://archive.debian.org
+        if (( OS_MAJOR >= 11 )); then security="$suite-security"; else security="$suite/updates"; fi
+        printf 'deb [%s] %s/debian %s main\ndeb [%s] %s/debian-security %s main\n' \
+            "$opts" "$base" "$suite" "$opts" "$base" "$security" > "$APT_TEMP_DIR/sources.list"
+        SOURCE_MODE="Debian 官方归档"
+    else
+        base=http://old-releases.ubuntu.com/ubuntu
+        for security in "$suite" "$suite-updates" "$suite-security"; do
+            printf 'deb [%s] %s %s main universe\n' "$opts" "$base" "$security"
+        done > "$APT_TEMP_DIR/sources.list"
+        SOURCE_MODE="Ubuntu 官方归档"
+    fi
+    warn "本次使用 $SOURCE_MODE，保留签名校验，仅归档条目忽略索引有效期。"
+}
+
+check_apt_sources() {
+    local file
+    for file in "$APT_TEMP_DIR/sources.list" "$APT_TEMP_DIR/sources.list.d/"*.list \
+        "$APT_TEMP_DIR/sources.list.d/"*.sources; do
+        [[ -f "$file" ]] || continue
+        if ! awk '
+            {
+                sub(/#.*/, "")
+                line=tolower($0)
+                if (line ~ /(^|[[:space:]\[])(trusted|allow-insecure|allow-weak|allow-downgrade-to-insecure)[[:space:]]*[:=][[:space:]]*(1|yes|true|on)([[:space:]\]]|$)/)
+                    bad=1
+            }
+            END {exit (bad ? 1 : 0)}
+        ' "$file"; then
+            die "请检查 ${file##*/} 是否可读，或含有绕过签名验证的设置。"
+        fi
+    done
+}
+
+prepare_apt() {
+    local file name
+    (( !APT_READY )) || return 0
+    (( !CHECK_ONLY )) || die "仅检查模式不启用安装仓库。"
+    for name in apt-cache id chown; do
+        command_exists "$name" || die "缺少 APT 所需的命令 $name。"
+    done
+    APT_VERSION="$(dpkg-query -W -f='${Version}' apt 2>>"$LOG_FILE")" ||
+        die "无法读取 APT 版本。"
+    dpkg --compare-versions "$APT_VERSION" ge 1.1 ||
+        die "APT $APT_VERSION 缺少所需的仓库签名隔离功能，可使用 --check 检查现有依赖。"
+    APT_TEMP_DIR="$(mktemp -d /var/tmp/install-deps-apt.XXXXXXXX)" ||
+        die "无法创建 APT 临时目录。"
+    mkdir -p "$APT_TEMP_DIR/lists/partial" "$APT_TEMP_DIR/archives/partial" \
+        "$APT_TEMP_DIR/sources.list.d" "$APT_TEMP_DIR/keyrings"
+    chmod 0755 "$APT_TEMP_DIR" "$APT_TEMP_DIR/lists" "$APT_TEMP_DIR/archives" \
+        "$APT_TEMP_DIR/sources.list.d" "$APT_TEMP_DIR/keyrings"
+    id _apt >/dev/null 2>&1 || die "系统缺少 APT 沙箱用户 _apt。"
+    chown _apt:root "$APT_TEMP_DIR/lists/partial" "$APT_TEMP_DIR/archives/partial"
+    chmod 0700 "$APT_TEMP_DIR/lists/partial" "$APT_TEMP_DIR/archives/partial"
+    (umask 077; : > "$APT_TEMP_DIR/sources.list")
+    if (( ARCHIVE )); then
+        write_apt_archive
+    else
+        if [[ -e /etc/apt/sources.list ]]; then
+            validate_root_file /etc/apt/sources.list
+            cp -- /etc/apt/sources.list "$APT_TEMP_DIR/sources.list"
+        fi
+        if [[ -d /etc/apt/sources.list.d ]]; then
+            validate_root_dir /etc/apt/sources.list.d
+            for file in /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources; do
+                [[ -e "$file" ]] || continue
+                validate_root_file "$file"
+                name="${file##*/}"
+                (umask 077; cp -- "$file" "$APT_TEMP_DIR/sources.list.d/$name") ||
+                    die "无法读取软件源文件 $file。"
+            done
+        fi
+        SOURCE_MODE="系统 APT 源"
+    fi
+    chmod 0600 "$APT_TEMP_DIR/sources.list"
+
+    APT_OPTIONS=(
+        "${APT_BASE_OPTIONS[@]}"
+        -o "Dir::Etc::sourcelist=$APT_TEMP_DIR/sources.list"
+        -o "Dir::Etc::sourceparts=$APT_TEMP_DIR/sources.list.d"
+        -o "Dir::State::lists=$APT_TEMP_DIR/lists"
+        -o "Dir::Cache::archives=$APT_TEMP_DIR/archives"
+        -o "Dir::Cache::pkgcache=$APT_TEMP_DIR/pkgcache.bin"
+        -o "Dir::Cache::srcpkgcache=$APT_TEMP_DIR/srcpkgcache.bin"
+    )
+    remove_temporary_docker_entries
+    check_apt_sources
+    APT_READY=1
+}
+
+apt_update() {
+    local output rc attempt saved
+    prepare_apt
+    (( !APT_UPDATED )) || return 0
+
+    for attempt in 1 2; do
+        output="$(mktemp "$WORK_DIR/apt-update.XXXXXXXX")" ||
+            die "无法创建 APT 输出文件。"
+        info "正在刷新软件包索引…"
+        rc=0
+        apt_get \
+            -o APT::Update::Error-Mode=any \
+            update > "$output" 2>&1 || rc=$?
+        cat "$output" >> "$LOG_FILE"
+        if (( VERBOSE )); then cat "$output"; fi
+
+        if (( rc == 0 )) &&
+            ! grep -Eq '^(Err:|E:|W: (Failed to fetch|Some index files failed))' "$output"; then
+            rm -f -- "$output"
+            APT_UPDATED=1
+            ok "软件包索引已更新。"
+            return 0
+        fi
+
+        if (( attempt == 1 )) &&
+            grep -Eiq '404 Not Found|Failed to fetch .*404' "$output"; then
+            saved="$WORK_DIR/apt-update.last"
+            cp -- "$output" "$saved" ||
+                die "无法保存 APT 索引 404 诊断信息。"
+            rm -f -- "$output"
+            warn "APT 索引更新遇到 HTTP 404，正在尝试官方备用源或重新刷新元数据。"
+            apt_recover_404 "$saved"
+            continue
+        fi
+
+        if (( !VERBOSE )); then show_error_log "$output"; fi
+        rm -f -- "$output"
+        if (( !ARCHIVE )); then
+            warn "若当前发行版已迁入官方归档，可用 --archive 重试。"
+        fi
+        die "软件包索引更新失败，请检查网络、软件源及签名。"
+    done
+}
+
+# ── APT 安装计划与执行前核对 ──────────────────────────────────
+
+prepare_apt_guard() {
+    local simulation="$1" dir="$2"
+    awk -v native="$ARCH" '
+        $1=="Remv" || $1=="Purg" {exit 1}
+        $1=="Inst" {
+            if ($3 !~ /^\(.+/ || split($2,p,":")>2 ||
+                p[1] !~ /^[a-z0-9][a-z0-9+.-]*$/ || names[p[1]]++) exit 1
+            arch=(p[2] ? p[2] : native)
+            if (arch!=native && arch!="all") exit 1
+            if (match($0,/\[[a-z0-9-]+\]\)/)) {
+                arch=substr($0,RSTART+1,RLENGTH-3)
+                if (arch!=native && arch!="all") exit 1
+                if (p[2] && p[2]!=arch) exit 1
+            }
+            version=substr($3,2)
+            sub(/\)$/, "", version)
+            if (version !~ /^[0-9A-Za-z.+:~-]+$/) exit 1
+            print p[1],arch,version
+            seen++
+        }
+        END {if (!seen) exit 1}
+    ' <<< "$simulation" > "$dir/plan" || return 1
+    # APT v3 同一个新包可以同时有解包和配置两行，按解包记录核对完整性。
+    cat > "$dir/guard.awk" <<'GUARD' || return 1
+function reject() {
+    print "APT transaction differs from the approved install-only plan." > "/dev/stderr"
+    bad=1
+    exit 1
+}
+BEGIN {
+    while ((getline < plan)>0) {
+        if (NF!=3 || $1 in versions) reject()
+        versions[$1]="v" $3
+        arches[$1]=$2
+        count++
+    }
+    close(plan)
+}
+NR==1 {
+    if ($0!="VERSION 3") reject()
+    next
+}
+!actions {
+    if (!NF) actions=1
+    next
+}
+{
+    if (NF!=9 || $2!="-" || $3!="-" || $5!="<" ||
+        !($1 in versions) || "v" $6!=versions[$1] || $7!=arches[$1]) reject()
+    if ($9=="**CONFIGURE**") next
+    if ($9 !~ /^\/.*\.deb$/ || unpacked[$1]++) reject()
+    seen++
+}
+END {
+    if (bad || !count || !actions || seen!=count) exit 1
+}
+GUARD
+    [[ -s "$dir/guard.awk" ]] || return 1
+    APT_GUARD_OPTIONS=(
+        -o "DPkg::Pre-Install-Pkgs::=/usr/bin/awk -v plan=$dir/plan -f $dir/guard.awk"
+        -o "DPkg::Tools::options::/usr/bin/awk::Version=3"
+        -o "DPkg::Tools::options::/usr/bin/awk::InfoFD=0"
+    )
+}
+
+# Debian 11 Security 已永久迁入官方归档。仅在自动识别到该迁移时，
+# 将已验证的修复写回对应源文件；原内容仅在内存中暂存，失败时尝试回滚，不创建备份文件。
+persist_debian11_archive_sources() {
+    local result count
+    [[ "$OS_ID" == debian && "$OS_MAJOR" == 11 ]] || return 0
+    result="$(
+        python3 -Es <<'PYAPTARCHIVE'
+import os, re, stat, tempfile
+apt_root = "/etc/apt"
+parts = os.path.join(apt_root, "sources.list.d")
+
+def safe_dir(path):
+    st = os.lstat(path)
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid != 0 or (st.st_mode & 0o022):
+        raise RuntimeError("unsafe directory: " + path)
+safe_dir(apt_root)
+if os.path.isdir(parts): safe_dir(parts)
+replacements = {
+    "http://deb.debian.org/debian-security", "https://deb.debian.org/debian-security",
+    "http://security.debian.org/debian-security", "https://security.debian.org/debian-security",
+}
+
+def set_option(options):
+    body = options.strip()
+    if body.startswith("[") and body.endswith("]"):
+        body = body[1:-1].strip()
+    if re.search(r"(^|\s)check-valid-until\s*=", body, re.I):
+        body = re.sub(r"(?i)(?<!\S)check-valid-until\s*=\s*[^\s]+", "check-valid-until=no", body)
+    else:
+        body = (body + " check-valid-until=no").strip()
+    return "[" + body + "] "
+
+def rewrite_list(data):
+    text = data.decode("utf-8")
+    out=[]; changed=False
+    for line in text.splitlines(keepends=True):
+        ending = "\r\n" if line.endswith("\r\n") else ("\n" if line.endswith("\n") else "")
+        body = line[:-len(ending)] if ending else line
+        m = re.match(r"^(\s*deb(?:-src)?\s+)(\[[^]]*\]\s+)?(\S+)(\s+)(\S+)(.*)$", body)
+        if not m or m.group(5).split() != ["bullseye-security"] or m.group(3).rstrip("/") not in replacements:
+            out.append(line); continue
+        opts=set_option(m.group(2) or "")
+        out.append(m.group(1)+opts+"https://archive.debian.org/debian-security"+m.group(4)+m.group(5)+m.group(6)+ending)
+        changed=True
+    return "".join(out).encode(), changed
+
+def fields(lines):
+    result={}; spans={}; i=0
+    while i<len(lines):
+        m=re.match(r"^([A-Za-z0-9-]+):\s*(.*)$", lines[i])
+        if not m: i+=1; continue
+        key=m.group(1).lower(); start=i; vals=[m.group(2)]; i+=1
+        while i<len(lines) and lines[i][:1] in (" ", "\t"):
+            vals.append(lines[i].strip()); i+=1
+        result[key]=" ".join(vals).split(); spans[key]=(start,i)
+    return result,spans
+
+def rewrite_sources(data):
+    text=data.decode("utf-8"); lines=text.splitlines(); changed=False
+    # Preserve stanza boundaries and comments; rewrite only matching Bullseye Security stanzas.
+    out=[]; stanza=[]
+    def flush(block):
+        nonlocal changed
+        if not block: return []
+        vals,spans=fields(block)
+        if vals.get("suites") != ["bullseye-security"] or not any(u.rstrip("/") in replacements for u in vals.get("uris", [])):
+            return block
+        us,ue=spans.get("uris",(-1,-1)); cs,ce=spans.get("check-valid-until",(-1,-1))
+        newuris=["https://archive.debian.org/debian-security" if u.rstrip("/") in replacements else u for u in vals["uris"]]
+        result=[]
+        for idx,line in enumerate(block):
+            if idx==us:
+                m=re.match(r"^(\s*URIs\s*:\s*)",line,re.I)
+                result.append(((m.group(1).rstrip() + " ") if m else "URIs: ")+" ".join(newuris))
+                continue
+            if us>=0 and us<idx<ue: continue
+            if cs>=0 and idx==cs:
+                result.append("Check-Valid-Until: no"); continue
+            if cs>=0 and cs<idx<ce: continue
+            result.append(line)
+        if cs<0: result.append("Check-Valid-Until: no")
+        changed=True
+        return result
+    for line in lines:
+        if not line.strip():
+            out.extend(flush(stanza)); stanza=[]; out.append(line)
+        else: stanza.append(line)
+    out.extend(flush(stanza))
+    ending="\r\n" if "\r\n" in text else "\n"
+    return (ending.join(out)+(ending if text.endswith(("\n","\r")) else "")).encode(),changed
+
+paths=[os.path.join(apt_root,"sources.list")]
+if os.path.isdir(parts): paths += [os.path.join(parts,n) for n in sorted(os.listdir(parts)) if n.endswith((".list",".sources"))]
+updates=[]
+for path in paths:
+    if not os.path.lexists(path) or os.path.islink(path) or not os.path.isfile(path): continue
+    st=os.stat(path,follow_symlinks=False)
+    if st.st_uid!=0 or st.st_mode & 0o022: raise RuntimeError("unsafe source file: "+path)
+    with open(path,"rb") as f: old=f.read()
+    new,changed = rewrite_sources(old) if path.endswith(".sources") else rewrite_list(old)
+    if changed and new!=old: updates.append((path,old,new,st))
+if not updates:
+    print("0"); raise SystemExit(0)
+staged=[]; applied=[]
+try:
+    for path,old,new,st in updates:
+        fd,tmp=tempfile.mkstemp(prefix=".install-deps-apt-",dir=os.path.dirname(path))
+        with os.fdopen(fd,"wb") as f: f.write(new); f.flush(); os.fsync(f.fileno())
+        os.chmod(tmp,stat.S_IMODE(st.st_mode)); os.chown(tmp,st.st_uid,st.st_gid)
+        staged.append((path,tmp,old,st))
+    for path,tmp,old,st in staged:
+        os.replace(tmp,path); applied.append((path,old,st))
+    for directory in {os.path.dirname(x[0]) for x in staged}:
+        fd=os.open(directory,os.O_RDONLY)
+        try: os.fsync(fd)
+        finally: os.close(fd)
+except Exception:
+    rollback_error=None
+    for path,old,st in reversed(applied):
+        tmp=None
+        try:
+            fd,tmp=tempfile.mkstemp(prefix=".install-deps-rollback-",dir=os.path.dirname(path))
+            with os.fdopen(fd,"wb") as f: f.write(old); f.flush(); os.fsync(f.fileno())
+            os.chmod(tmp,stat.S_IMODE(st.st_mode)); os.chown(tmp,st.st_uid,st.st_gid); os.replace(tmp,path)
+        except Exception as exc:
+            rollback_error=str(exc)
+            if tmp:
+                try: os.unlink(tmp)
+                except OSError: pass
+    for path,tmp,old,st in staged:
+        try:
+            if os.path.exists(tmp): os.unlink(tmp)
+        except OSError: pass
+    raise RuntimeError("source persistence failed; rollback="+("failed: "+rollback_error if rollback_error else "completed"))
+print(len(updates))
+PYAPTARCHIVE
+    )" || {
+        warn "Bullseye Security 归档源已用于本次安装，但系统源持久修复失败。"
+        return 1
+    }
+    read -r count <<< "$result"
+    [[ "$count" =~ ^[0-9]+$ ]] || { warn "无法确认 Debian 11 软件源持久修复结果。"; return 1; }
+    if (( count > 0 )); then
+        SOURCE_MODE="Debian Security 官方归档（仅修复 Security 条目）"
+        ok "已将 Bullseye Security 官方归档地址写回对应软件源，其他源条目保持不变。"
+    fi
+    return 0
+}
+
+# 仅在软件包下载阶段确认 HTTP 404 时恢复；不处理签名、TLS、DNS 或事务错误。
+apt_recover_404() {
+    local output="$1" changed=0 archive_changed=0 failed_urls=""
+    APT_UPDATED=0
+    if ! command_exists python3; then
+        info "缺少 Python 3，无法核对 404 对应的仓库地址；不自动改写软件源，仅刷新原仓库元数据。"
+        return 0
+    fi
+    failed_urls="$(python3 -Es - "$output" "$OS_ID" <<'PYAPT404CHECK'
+import re,sys
+path,os_id=sys.argv[1:3]
+lines=open(path,"r",encoding="utf-8",errors="replace").readlines()
+def official(url):
+    if os_id=="debian": return bool(re.match(r"^https?://(?:deb\.debian\.org|security\.debian\.org)/",url,re.I))
+    if os_id=="ubuntu": return bool(re.match(r"^https?://(?:[a-z0-9-]+\.)*ubuntu\.com/",url,re.I))
+    return False
+found=set()
+for i,line in enumerate(lines):
+    m=re.match(r"^\s*Err:\d+\s+(\S+)",line)
+    if m:
+        url=m.group(1).rstrip(" ,:")
+        block=line
+        for following in lines[i+1:i+5]:
+            if re.match(r"^\s*(?:Err|Hit|Get|Ign):\d+\s+",following): break
+            block+=following
+        if official(url) and re.search(r"\b404\b|404\s+Not Found",block,re.I): found.add(url)
+    if re.search(r"\b404\b",line,re.I):
+        for url in re.findall(r"https?://[^\s'\"]+",line):
+            url=url.rstrip(" ,:)]")
+            if official(url): found.add(url)
+print("\n".join(sorted(found)))
+PYAPT404CHECK
+    )" || failed_urls=""
+    if [[ -z "$failed_urls" ]]; then
+        info "未确认是受支持的官方仓库地址 404，不自动改写软件源；仅刷新当前索引。"
+        return 0
+    fi
+    changed="$(python3 -Es - "$APT_TEMP_DIR" "$OS_ID" "$OS_MAJOR" "$failed_urls" <<'PYAPT404'
+import os,re,sys
+root,os_id,os_major,raw_failed=sys.argv[1:5]
+failed=[x.strip().rstrip("/") for x in raw_failed.splitlines() if x.strip()]
+changed=archive_changed=0
+
+def affected(uri):
+    u=uri.rstrip("/")
+    return any(f==u or f.startswith(u+"/") for f in failed)
+
+def rewrite_uri(uri):
+    if not affected(uri): return uri,False
+    clean=uri.rstrip("/")
+    if os_id=="debian":
+        if os_major=="11" and clean in ("http://deb.debian.org/debian-security","https://deb.debian.org/debian-security","http://security.debian.org/debian-security","https://security.debian.org/debian-security"):
+            return "https://archive.debian.org/debian-security",True
+        mapping={
+          "http://deb.debian.org/debian":"https://cloudfront.debian.net/debian",
+          "https://deb.debian.org/debian":"https://cloudfront.debian.net/debian",
+          "http://deb.debian.org/debian-security":"https://cloudfront.debian.net/debian-security",
+          "https://deb.debian.org/debian-security":"https://cloudfront.debian.net/debian-security",
+          "http://security.debian.org/debian-security":"https://cloudfront.debian.net/debian-security",
+          "https://security.debian.org/debian-security":"https://cloudfront.debian.net/debian-security"}
+        return mapping.get(clean,uri),False
+    if os_id=="ubuntu":
+        if clean in ("http://security.ubuntu.com/ubuntu","https://security.ubuntu.com/ubuntu") or re.match(r"^https?://[a-z]{2}\.archive\.ubuntu\.com/ubuntu$",clean):
+            return "https://archive.ubuntu.com/ubuntu",False
+        if clean=="http://archive.ubuntu.com/ubuntu": return "https://archive.ubuntu.com/ubuntu",False
+    return uri,False
+
+def set_validity(options):
+    body=options.strip()
+    if body.startswith("[") and body.endswith("]"): body=body[1:-1].strip()
+    if re.search(r"(?i)(?<!\S)check-valid-until\s*=",body):
+        body=re.sub(r"(?i)(?<!\S)check-valid-until\s*=\s*[^\s]+","check-valid-until=no",body)
+    else: body=(body+" check-valid-until=no").strip()
+    return "["+body+"] "
+
+def rewrite_list(path):
+    global changed,archive_changed
+    try: lines=open(path,"r",encoding="utf-8").readlines()
+    except (OSError,UnicodeError): return
+    out=[]; local=arch=0
+    for line in lines:
+        ending="\r\n" if line.endswith("\r\n") else ("\n" if line.endswith("\n") else "")
+        body=line[:-len(ending)] if ending else line
+        m=re.match(r"^(\s*deb(?:-src)?\s+)(\[[^]]*\]\s+)?(\S+)(\s+)(\S+)(.*)$",body)
+        if not m: out.append(line); continue
+        new_uri,is_arch=rewrite_uri(m.group(3))
+        if new_uri==m.group(3): out.append(line); continue
+        opts=(m.group(2) or "").strip()
+        if is_arch: opts=set_validity(opts)
+        elif opts: opts+=" "
+        out.append(m.group(1)+opts+new_uri+m.group(4)+m.group(5)+m.group(6)+ending)
+        local+=1; arch+=int(is_arch)
+    if local:
+        with open(path,"w",encoding="utf-8",newline="") as f: f.writelines(out)
+        changed+=local; archive_changed+=arch
+
+def parse_fields(lines):
+    vals={}; spans={}; i=0
+    while i<len(lines):
+        m=re.match(r"^([A-Za-z0-9-]+):\s*(.*)$",lines[i])
+        if not m: i+=1; continue
+        key=m.group(1).lower(); a=i; value=[m.group(2)]; i+=1
+        while i<len(lines) and lines[i][:1] in (" ","\t"):
+            value.append(lines[i].strip()); i+=1
+        vals[key]=" ".join(value).split(); spans[key]=(a,i)
+    return vals,spans
+
+def rewrite_sources(path):
+    global changed,archive_changed
+    try: content=open(path,"r",encoding="utf-8").read()
+    except (OSError,UnicodeError): return
+    blocks=re.split(r"(\n[ \t]*\n)",content); local=arch=0
+    for bi in range(0,len(blocks),2):
+        lines=blocks[bi].splitlines(); vals,spans=parse_fields(lines)
+        if not vals.get("uris"): continue
+        new_uris=[]; stanza_changed=False; stanza_arch=0
+        for uri in vals["uris"]:
+            new,is_arch=rewrite_uri(uri); new_uris.append(new)
+            if new!=uri: stanza_changed=True; stanza_arch+=int(is_arch)
+        if not stanza_changed: continue
+        us,ue=spans.get("uris",(-1,-1)); cs,ce=spans.get("check-valid-until",(-1,-1))
+        out=[]
+        for idx,line in enumerate(lines):
+            if idx==us:
+                m=re.match(r"^(\s*URIs\s*:\s*)",line,re.I)
+                out.append(((m.group(1).rstrip() + " ") if m else "URIs: ")+" ".join(new_uris)); continue
+            if us>=0 and us<idx<ue: continue
+            if stanza_arch and vals.get("suites")==["bullseye-security"] and cs>=0 and idx==cs:
+                out.append("Check-Valid-Until: no"); continue
+            if stanza_arch and vals.get("suites")==["bullseye-security"] and cs>=0 and cs<idx<ce: continue
+            out.append(line)
+        if stanza_arch and vals.get("suites")==["bullseye-security"] and cs<0: out.append("Check-Valid-Until: no")
+        blocks[bi]="\n".join(out); local+=1; arch+=stanza_arch
+    if local:
+        with open(path,"w",encoding="utf-8",newline="") as f: f.write("".join(blocks))
+        changed+=local; archive_changed+=arch
+
+for name in ["sources.list"]:
+    p=os.path.join(root,name)
+    if os.path.isfile(p) and not os.path.islink(p): rewrite_list(p)
+parts=os.path.join(root,"sources.list.d")
+if os.path.isdir(parts) and not os.path.islink(parts):
+    for name in sorted(os.listdir(parts)):
+        p=os.path.join(parts,name)
+        if os.path.islink(p) or not os.path.isfile(p): continue
+        if name.endswith(".list"): rewrite_list(p)
+        elif name.endswith(".sources"): rewrite_sources(p)
+print("%d %d"%(changed,archive_changed))
+PYAPT404
+    )" || die "无法处理 APT 官方备用源配置。"
+    read -r changed archive_changed <<< "$changed"
+    [[ "$changed" =~ ^[0-9]+$ && "$archive_changed" =~ ^[0-9]+$ ]] || die "无法确认 APT 备用源变更结果。"
+    if (( changed > 0 )); then
+        find "$APT_TEMP_DIR/lists" -mindepth 1 -maxdepth 1 ! -name partial -exec rm -rf -- {} + || die "无法清理切换源前的临时 APT 索引。"
+        rm -f -- "$APT_TEMP_DIR/pkgcache.bin" "$APT_TEMP_DIR/srcpkgcache.bin"
+        case "$OS_ID:$OS_MAJOR" in
+            debian:11) SOURCE_MODE="Debian 官方归档（404 自动回退）" ;;
+            debian:*) SOURCE_MODE="Debian 官方备用镜像（404 自动回退）" ;;
+            ubuntu:*) SOURCE_MODE="Ubuntu 官方备用入口（404 自动回退）" ;;
+        esac
+        if [[ "$OS_ID:$OS_MAJOR" == debian:11 ]] && (( archive_changed > 0 )) && (( !ARCHIVE )); then
+            persist_debian11_archive_sources || :
+        else
+            warn "检测到软件包下载 404，已在临时 APT 配置中仅切换对应的官方源；系统原软件源未修改。"
+        fi
+    else
+        info "404 对应的官方源未能与临时源条目精确匹配，未改写其他源；将刷新原仓库元数据后重试。"
+    fi
+    return 0
+}
+
+apt_install_safe() {
+    local packages=("$@")
+    local simulation count package output rc attempt
+    local -a APT_GUARD_OPTIONS=()
+    (( $# > 0 )) || return 0
+    (( !CHECK_ONLY )) ||
+        die "仅检查模式禁止安装软件包。"
+
+    for attempt in 1 2; do
+        apt_update
+        info "正在核对安装计划…"
+        if ! simulation="$(
+            apt_get \
+                -s \
+                --no-upgrade \
+                --no-install-recommends \
+                --no-remove \
+                install "${packages[@]}" 2>&1
+        )"; then
+            printf '%s\n' "$simulation" >> "$LOG_FILE"
+            printf '%s\n' "$simulation" | tail -n 20 >&2
+            die "APT 无法生成安全的安装计划。"
+        fi
+        printf '%s\n' "$simulation" >> "$LOG_FILE"
+        if (( VERBOSE )); then printf '%s\n' "$simulation"; fi
+        if grep -Eq '^(Remv|Purg) ' <<< "$simulation"; then
+            grep -E '^(Remv|Purg) ' <<< "$simulation" >&2
+            die "安装计划需要删除已有软件包，已取消安装。"
+        fi
+        if grep -Eq '^Inst [^ ]+ \[[^]]+\]' <<< "$simulation"; then
+            grep -E '^Inst [^ ]+ \[[^]]+\]' <<< "$simulation" >&2
+            die "安装计划需要升级、降级或替换已有软件包，已取消安装。"
+        fi
+        count="$(awk '$1=="Inst" {n++} END {print n+0}' <<< "$simulation")"
+        (( count > 0 )) || die "没有可验证的新增安装计划。"
+
+        info "计划新增 $count 个软件包，保留现有版本。"
+        if [[ -z "$APT_GUARD_DIR" ]]; then
+            APT_GUARD_DIR="$(mktemp -d "$WORK_DIR/plan.XXXXXXXX")" ||
+                die "无法创建 APT 事务检查目录。"
+        fi
+        prepare_apt_guard "$simulation" "$APT_GUARD_DIR" ||
+            die "无法生成 APT 事务保护规则。"
+
+        output="$(mktemp "$WORK_DIR/apt-install.XXXXXXXX")" ||
+            die "无法创建 APT 安装输出文件。"
+        info "正在下载并安装软件包…"
+        rc=0
+        IN_TRANSACTION=1
+        apt_get \
+            "${APT_GUARD_OPTIONS[@]}" \
+            --no-upgrade \
+            --no-install-recommends \
+            --no-remove \
+            install -y "${packages[@]}" </dev/null > "$output" 2>&1 || rc=$?
+        cat "$output" >> "$LOG_FILE" ||
+            die "无法写入 APT 安装日志。"
+        if (( VERBOSE )); then cat "$output"; fi
+
+        if (( rc == 0 )); then
+            rm -f -- "$output"
+            break
+        fi
+
+        # 仅对 APT 明确报告的归档文件 404 重试；不把签名、TLS、DNS、
+        # 依赖冲突、dpkg 配置失败等错误降级为换源重试。
+        if (( attempt == 1 )) &&
+            grep -Eiq 'Failed to fetch .*404|404 Not Found' "$output" &&
+            grep -Eiq 'Unable to fetch some archives|Failed to fetch' "$output" &&
+            ! grep -Eiq '(^|[[:space:]])dpkg:|Setting up |Unpacking ' "$output"; then
+            IN_TRANSACTION=0
+            cp -- "$output" "$WORK_DIR/apt-install.last" ||
+                die "无法保存 APT 404 诊断信息。"
+            rm -f -- "$output"
+            warn "APT 下载阶段遇到 HTTP 404，启动一次受限的软件源恢复。"
+            apt_recover_404 "$WORK_DIR/apt-install.last"
+            apt_update
+            continue
+        fi
+
+        if (( !VERBOSE )); then show_error_log "$output"; fi
+        rm -f -- "$output"
+        die "APT 安装失败，已完成的安装不会自动回滚。"
+    done
+
+    for package in "${packages[@]}"; do
+        pkg_installed "${package%%=*}" ||
+            die "安装后无法验证 ${package%%=*}。"
+    done
+    check_dpkg_state ||
+        die "安装完成，但 APT 软件包状态检查未通过。"
+    IN_TRANSACTION=0
+    INSTALL_COUNT=$((INSTALL_COUNT + count))
+    ok "已安装 $count 个软件包。"
+}
+
+# ── CentOS 临时软件源 ──────────────────────────────────
+
+find_rpm_python() {
+    local candidate
+    if [[ "$PKG_MANAGER" == "YUM" ]]; then
+        for candidate in \
+            /usr/bin/python2 \
+            /usr/bin/python2.7 \
+            /usr/bin/python; do
+            if [[ -x "$candidate" ]] &&
+                "$candidate" -Es -c 'import yum, rpm' \
+                    >/dev/null 2>&1; then
+                RPM_PYTHON="$candidate"
+                return 0
+            fi
+        done
+        die "缺少 YUM 原生 Python 模块，无法验证安装事务。"
+    fi
+    for candidate in \
+        /usr/libexec/platform-python \
+        /usr/bin/python3 \
+        /usr/bin/python3.12 \
+        /usr/bin/python3.11 \
+        /usr/bin/python3.9; do
+        if [[ -x "$candidate" ]] &&
+            "$candidate" -Es -c \
+                'import dnf, dnf.transaction, rpm' \
+                >/dev/null 2>&1; then
+            RPM_PYTHON="$candidate"
+            return 0
+        fi
+    done
+    die "缺少 DNF 4 原生 Python 模块，无法验证安装事务。"
+}
+
+find_centos_key() {
+    local key
+    if [[ "$OS_MAJOR" == "7" ]]; then
+        for key in \
+            "/etc/pki/rpm-gpg/RPM-GPG-KEY-CentOS-7-$ARCH" \
+            /etc/pki/rpm-gpg/RPM-GPG-KEY-CentOS-7; do
+            if [[ -f "$key" && ! -L "$key" ]]; then
+                printf '%s\n' "$key"
+                return 0
+            fi
+        done
+    else
+        for key in \
+            /etc/pki/rpm-gpg/RPM-GPG-KEY-centosofficial \
+            /etc/pki/rpm-gpg/RPM-GPG-KEY-CentOS-Official \
+            /etc/pki/rpm-gpg/RPM-GPG-KEY-CentOS-8; do
+            if [[ -f "$key" && ! -L "$key" ]]; then
+                printf '%s\n' "$key"
+                return 0
+            fi
+        done
+    fi
+    return 1
+}
+
+write_vault_repo() {
+    local id="$1"
+    local name="$2"
+    local url="$3"
+    local key="$4"
+    cat >> "$RPM_REPO_DIR/centos-vault.repo" <<EOF
+
+[$id]
+name=$name
+baseurl=$url
+enabled=1
+gpgcheck=1
+gpgkey=file://$key
+sslverify=1
+skip_if_unavailable=0
+metadata_expire=3600
+EOF
+}
+
+setup_centos_vault() {
+    local key vault
+    key="$(find_centos_key)" ||
+        die "未找到 CentOS 官方 RPM 公钥。"
+    validate_root_file "$key"
+    : > "$RPM_REPO_DIR/centos-vault.repo"
+    case "$OS_VARIANT:$OS_MAJOR" in
+        centos-linux:7)
+            if [[ "$ARCH" == "x86_64" ]]; then
+                vault="https://vault.centos.org/7.9.2009"
+            else
+                vault="https://vault.centos.org/altarch/7.9.2009"
+            fi
+            write_vault_repo \
+                "deps-base" \
+                "CentOS 7 - Base" \
+                "$vault/os/$ARCH/" \
+                "$key"
+            write_vault_repo \
+                "deps-updates" \
+                "CentOS 7 - Updates" \
+                "$vault/updates/$ARCH/" \
+                "$key"
+            write_vault_repo \
+                "deps-extras" \
+                "CentOS 7 - Extras" \
+                "$vault/extras/$ARCH/" \
+                "$key"
+            ;;
+        centos-linux:8)
+            vault="https://vault.centos.org/8.5.2111"
+            write_vault_repo \
+                "deps-baseos" \
+                "CentOS 8 - BaseOS" \
+                "$vault/BaseOS/$ARCH/os/" \
+                "$key"
+            write_vault_repo \
+                "deps-appstream" \
+                "CentOS 8 - AppStream" \
+                "$vault/AppStream/$ARCH/os/" \
+                "$key"
+            write_vault_repo \
+                "deps-extras" \
+                "CentOS 8 - Extras" \
+                "$vault/extras/$ARCH/os/" \
+                "$key"
+            ;;
+        centos-stream:8)
+            vault="https://vault.centos.org/8-stream"
+            write_vault_repo \
+                "deps-baseos" \
+                "CentOS Stream 8 - BaseOS" \
+                "$vault/BaseOS/$ARCH/os/" \
+                "$key"
+            write_vault_repo \
+                "deps-appstream" \
+                "CentOS Stream 8 - AppStream" \
+                "$vault/AppStream/$ARCH/os/" \
+                "$key"
+            write_vault_repo \
+                "deps-extras" \
+                "CentOS Stream 8 - Extras" \
+                "$vault/extras/$ARCH/os/" \
+                "$key"
+            ;;
+        *)
+            die "当前系统不适用 CentOS Vault 软件源。"
+            ;;
+    esac
+    chmod 0644 "$RPM_REPO_DIR/centos-vault.repo"
+    SOURCE_MODE="CentOS Vault（临时）"
+    info "正在使用 CentOS Vault 官方归档源。"
+}
+
+setup_centos_current_repos() {
+    local file count=0
+    validate_root_dir /etc/yum.repos.d
+    for file in /etc/yum.repos.d/*.repo; do
+        [[ -f "$file" ]] || continue
+        if grep -Eiq \
+            '^[[:space:]]*\[(baseos|appstream|extras-common|extras|crb)\][[:space:]]*$' \
+            "$file"; then
+            validate_root_file "$file"
+            cp -- "$file" \
+                "$RPM_REPO_DIR/$(basename "$file")" ||
+                die "无法读取 CentOS 软件源配置（$file）"
+            count=$((count + 1))
+        fi
+    done
+    (( count > 0 )) ||
+        die "未找到 CentOS Stream 的系统软件源。"
+    SOURCE_MODE="CentOS Stream 系统源"
+}
+
+# ── YUM 与 DNF 原生事务检查 ──────────────────────────────────
+
+create_rpm_helper() {
+    cat > "$RPM_HELPER" <<'PYTHON'
+# -*- coding: utf-8 -*-
+
+from __future__ import print_function
+
+import os
+import sys
+import traceback
+import collections
+
+import rpm
+
+MANAGER = os.environ["DEPS_MANAGER"]
+REPOSDIR = os.environ["DEPS_REPOSDIR"]
+CACHEDIR = os.environ["DEPS_CACHEDIR"]
+RELEASEVER = os.environ["DEPS_RELEASEVER"]
+ARCH = os.environ["DEPS_ARCH"]
+VAULT = os.environ["DEPS_VAULT"] == "1"
+PLAN_FILE = os.environ["DEPS_PLAN_FILE"]
+VERBOSE = os.environ.get("DEPS_VERBOSE", "0") == "1"
+
+MODE = sys.argv[1]
+REQUESTED = sys.argv[2:]
+
+DOCKER_REPO = "deps-docker-ce-stable"
+
+DOCKER_NAMES = {
+    "docker-ce",
+    "docker-ce-cli",
+    "containerd.io",
+    "docker-compose-plugin",
+    "docker-buildx-plugin",
+    "docker-ce-rootless-extras",
+    "docker-scan-plugin",
+    "docker-model-plugin"
+}
+
+
+def fail(message):
+    raise RuntimeError(message)
+
+
+def snapshot():
+    transaction = rpm.TransactionSet()
+    records = collections.Counter()
+    for header in transaction.dbMatch():
+        name = str(header["name"])
+        # Importing repository public keys adds gpg-pubkey
+        # records, not application packages.
+        if name == "gpg-pubkey":
+            continue
+        key = (
+            name,
+            str(header["epoch"] or 0),
+            str(header["version"]),
+            str(header["release"]),
+            str(header["arch"])
+        )
+        records[key] += 1
+    if not records:
+        fail("RPM database returned no package records.")
+    return records
+
+
+def package_key(package):
+    return (
+        str(package.name),
+        str(package.epoch or 0),
+        str(package.version),
+        str(package.release),
+        str(package.arch)
+    )
+
+
+def package_source(package):
+    if MANAGER == "YUM":
+        return str(package.repoid)
+    return str(package.reponame)
+
+
+def fingerprint(packages):
+    return sorted(
+        (package_key(package), package_source(package))
+        for package in packages
+    )
+
+
+def check_plan(packages, before):
+    if not packages:
+        fail("Empty package transaction.")
+    old_names = set(item[0] for item in before)
+    new_names = set()
+    for package in packages:
+        name = str(package.name)
+        source = package_source(package)
+        if name in old_names:
+            fail("Existing package would be changed: " + name)
+        if name in new_names:
+            fail("Multiple package versions selected: " + name)
+        new_names.add(name)
+        if str(package.arch) not in (ARCH, "noarch"):
+            fail("Unexpected architecture: " + str(package))
+        if name in DOCKER_NAMES and source != DOCKER_REPO:
+            fail("Unexpected Docker package source: %s / %s" %
+                 (name, source))
+        if source == DOCKER_REPO and name not in DOCKER_NAMES:
+            fail("Unexpected Docker repository package: " + name)
+    for name in REQUESTED:
+        if name not in new_names:
+            fail("Requested package not present in plan: " + name)
+    with open(PLAN_FILE, "w") as output:
+        for package in packages:
+            output.write(
+                "%s\t%s\t%s\n" % (
+                    package.name,
+                    str(package),
+                    package_source(package)
+                )
+            )
+    print("Approved install-only transaction: %d package(s)." %
+          len(packages))
+    for package in packages:
+        print("  + %s [%s]" % (
+            package,
+            package_source(package)
+        ))
+    sys.stdout.flush()
+
+
+def check_result(before, packages):
+    after = snapshot()
+    expected = before.copy()
+    for package in packages:
+        expected[package_key(package)] += 1
+    removed = before - after
+    if removed:
+        fail("Existing RPM records changed or disappeared: " +
+             str(list(removed.keys())[:10]))
+    missing = expected - after
+    if missing:
+        fail("Planned packages were not installed: " +
+             str(list(missing.keys())[:10]))
+    unexpected = after - expected
+    if unexpected:
+        fail("Unexpected package changes detected: " +
+             str(list(unexpected.keys())[:10]))
+
+
+def check_database_unchanged(before):
+    if snapshot() != before:
+        fail("RPM database changed after transaction approval.")
+
+
+def key_callback(*args, **kwargs):
+    # Only root-controlled repository configurations are used.
+    # The Docker repository public key is fingerprint-checked
+    # before the repository is configured.
+    return True
+
+
+def mark_committing():
+    # The optional plugin may be skipped only before a transaction has started.
+    with open(PLAN_FILE + ".commit", "w") as marker:
+        marker.write("commit\n")
+
+
+def yum_run():
+    import yum
+    import yum.constants
+    base = yum.YumBase()
+    locked = False
+    try:
+        base.preconf.init_plugins = False
+        base.preconf.debuglevel = 2 if VERBOSE else 0
+        base.preconf.errorlevel = 2
+        conf = base.conf
+        conf.reposdir = [REPOSDIR]
+        conf.cachedir = CACHEDIR
+        conf.assumeyes = True
+        conf.gpgcheck = True
+        conf.obsoletes = False
+        conf.skip_broken = False
+        conf.exactarch = True
+        conf.keepcache = False
+        if hasattr(conf, "retries"):
+            conf.retries = 3
+        base.doLock()
+        locked = True
+        allowed_repos = {
+            "deps-base",
+            "deps-updates",
+            "deps-extras",
+            DOCKER_REPO
+        }
+        enabled = base.repos.listEnabled()
+        if not enabled:
+            fail("No enabled YUM repository.")
+        for repo in enabled:
+            if repo.id not in allowed_repos:
+                fail("Unexpected YUM repository: " + repo.id)
+            if not repo.gpgcheck:
+                fail("GPG check is disabled: " + repo.id)
+            repo.skip_if_unavailable = False
+        base.doRepoSetup()
+        base.doSackSetup()
+        base.doRpmDBSetup()
+        before = snapshot()
+        old_names = set(item[0] for item in before)
+        for name in REQUESTED:
+            if name in old_names:
+                fail("Package already installed: " + name)
+            candidates = [
+                package
+                for package in base.pkgSack.searchNevra(name=name)
+                if package.arch in (ARCH, "noarch")
+            ]
+            if name in DOCKER_NAMES:
+                candidates = [
+                    package for package in candidates
+                    if package.repoid == DOCKER_REPO
+                ]
+            else:
+                candidates = [
+                    package for package in candidates
+                    if package.repoid != DOCKER_REPO
+                ]
+            if not candidates:
+                fail("No suitable package candidate: " + name)
+            selected = base.bestPackagesFromList(candidates)
+            if not selected:
+                fail("Cannot select package candidate: " + name)
+            base.install(po=selected[0])
+        result, messages = base.buildTransaction()
+        if result != 2:
+            fail("YUM dependency resolution failed: " +
+                 "; ".join(str(item) for item in messages))
+        allowed_actions = {
+            yum.constants.TS_INSTALL,
+            yum.constants.TS_TRUEINSTALL
+        }
+        packages = []
+        for member in base.tsInfo.getMembers():
+            if member.output_state not in allowed_actions:
+                fail("Forbidden YUM transaction action: %s / %s" %
+                     (member.po, member.output_state))
+            packages.append(member.po)
+        check_plan(packages, before)
+        approved = fingerprint(packages)
+        errors = base.downloadPkgs(packages)
+        if errors:
+            fail("RPM download failed: " + str(errors))
+        for package in packages:
+            result, message = base.sigCheckPkg(package)
+            if result == 1:
+                base.getKeyForPackage(
+                    package,
+                    callback=key_callback
+                )
+                result, message = base.sigCheckPkg(package)
+            if result != 0:
+                fail("RPM signature verification failed: %s / %s" %
+                     (package, message))
+        check_database_unchanged(before)
+        current = []
+        for member in base.tsInfo.getMembers():
+            if member.output_state not in allowed_actions:
+                fail("YUM action changed before execution.")
+            current.append(member.po)
+        if fingerprint(current) != approved:
+            fail("YUM transaction changed before execution.")
+        mark_committing()
+        result = base.processTransaction()
+        if hasattr(result, "return_code"):
+            if result.return_code != 0:
+                fail("YUM transaction returned an error.")
+        check_result(before, packages)
+        return 0
+    finally:
+        try:
+            base.closeRpmDB()
+        except Exception:
+            pass
+        if locked:
+            try:
+                base.doUnlock()
+            except Exception:
+                pass
+
+
+def dnf_run():
+    import dnf
+    import dnf.transaction
+    base = dnf.Base()
+    try:
+        conf = base.conf
+        conf.read()
+        conf.reposdir = [REPOSDIR]
+        conf.cachedir = CACHEDIR
+        # Keep DNF's normal persistdir, RPM database and history.
+        conf.substitutions["releasever"] = RELEASEVER
+        conf.substitutions["basearch"] = ARCH
+        conf.substitutions["arch"] = ARCH
+        if not VAULT:
+            conf.substitutions["stream"] = RELEASEVER + "-stream"
+        conf.assumeyes = True
+        conf.gpgcheck = True
+        conf.install_weak_deps = False
+        conf.obsoletes = False
+        conf.best = True
+        conf.retries = 3
+        conf.timeout = 30
+        base.read_all_repos()
+        if VAULT:
+            allowed_repos = {
+                "deps-baseos",
+                "deps-appstream",
+                "deps-extras",
+                DOCKER_REPO
+            }
+        else:
+            allowed_repos = {
+                "baseos",
+                "appstream",
+                "extras-common",
+                "extras",
+                "crb",
+                DOCKER_REPO
+            }
+        enabled = []
+        for repo in list(base.repos.values()):
+            if repo.id not in allowed_repos:
+                repo.disable()
+                continue
+            if not repo.enabled:
+                continue
+            if not repo.gpgcheck:
+                fail("GPG check is disabled: " + repo.id)
+            repo.skip_if_unavailable = False
+            repo.sslverify = True
+            enabled.append(repo.id)
+        if not enabled:
+            fail("No enabled DNF repository.")
+        if not VAULT:
+            if "baseos" not in enabled:
+                fail("BaseOS is not enabled.")
+            if "appstream" not in enabled:
+                fail("AppStream is not enabled.")
+        base.fill_sack(
+            load_system_repo=True,
+            load_available_repos=True
+        )
+        before = snapshot()
+        old_names = set(item[0] for item in before)
+        for name in REQUESTED:
+            if name in old_names:
+                fail("Package already installed: " + name)
+            query = (
+                base.sack.query()
+                .available()
+                .filter(name=name, arch=[ARCH, "noarch"])
+            )
+            if name in DOCKER_NAMES:
+                query = query.filter(reponame=DOCKER_REPO)
+            else:
+                query = query.filter(
+                    reponame__neq=DOCKER_REPO
+                )
+            candidates = list(query.latest())
+            if not candidates:
+                fail("No suitable package candidate: " + name)
+            native = [
+                package for package in candidates
+                if package.arch == ARCH
+            ]
+            selected = max(native or candidates)
+            base.package_install(selected, strict=True)
+        base.resolve(allow_erasing=False)
+        items = list(base.transaction)
+        if not items:
+            fail("Empty DNF transaction.")
+        install_action = getattr(
+            dnf.transaction,
+            "PKG_INSTALL",
+            None
+        )
+        if install_action is None:
+            fail("Unsupported DNF transaction API.")
+        for item in items:
+            if item.action != install_action:
+                fail("Forbidden DNF transaction action: %s / %s" %
+                     (item.pkg, item.action))
+        if list(base.transaction.remove_set):
+            fail("DNF transaction contains package removals.")
+        packages = list(base.transaction.install_set)
+        check_plan(packages, before)
+        approved = fingerprint(packages)
+        base.download_packages(packages)
+        for package in packages:
+            result, message = base.package_signature_check(
+                package
+            )
+            if result == 1:
+                base.package_import_key(
+                    package,
+                    key_callback
+                )
+                result, message = base.package_signature_check(
+                    package
+                )
+            if result != 0:
+                fail("RPM signature verification failed: %s / %s" %
+                     (package, message))
+        check_database_unchanged(before)
+        for item in base.transaction:
+            if item.action != install_action:
+                fail("DNF transaction changed before execution.")
+        if list(base.transaction.remove_set):
+            fail("DNF removal detected before execution.")
+        current = list(base.transaction.install_set)
+        if fingerprint(current) != approved:
+            fail("DNF package selection changed before execution.")
+        # DNF performs the RPM transaction using its native lock.
+        # Do not create a second independent RPM database.
+        mark_committing()
+        base.do_transaction()
+        check_result(before, packages)
+        return 0
+    finally:
+        base.close()
+
+
+def main():
+    if MODE != "install":
+        fail("Unsupported operation.")
+    if not REQUESTED:
+        fail("No requested package.")
+    if MANAGER == "YUM":
+        return yum_run()
+    if MANAGER == "DNF":
+        return dnf_run()
+    fail("Unsupported package manager.")
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except Exception as exc:
+        print(
+            "RPM transaction rejected: %s" % str(exc),
+            file=sys.stderr
+        )
+        if VERBOSE:
+            traceback.print_exc()
+        sys.exit(1)
+PYTHON
+    chmod 0600 "$RPM_HELPER"
+}
+
+prepare_rpm() {
+    (( !RPM_READY )) || return 0
+    (( !CHECK_ONLY )) ||
+        die "仅检查模式禁止初始化安装仓库。"
+    (( RPM_AUDIT_AVAILABLE )) ||
+        die "无法验证 RPM 依赖状态，不执行软件包安装。"
+    (( OS_MAJOR >= 7 )) || die "CentOS $OS_MAJOR 缺少兼容的自动安装环境，请用 --check 检查现有依赖。"
+    command_exists comm || die "缺少 RPM 校验命令 comm。"
+    find_rpm_python
+    RPM_REPO_DIR="$WORK_DIR/repos"
+    RPM_CACHE_DIR="$WORK_DIR/rpm-cache"
+    RPM_HELPER="$WORK_DIR/rpm-transaction.py"
+    mkdir -p "$RPM_REPO_DIR" "$RPM_CACHE_DIR"
+    chmod 0700 "$RPM_REPO_DIR" "$RPM_CACHE_DIR"
+    if (( RPM_USE_VAULT )); then
+        setup_centos_vault
+    else
+        setup_centos_current_repos
+    fi
+    create_rpm_helper
+    RPM_READY=1
+}
+
+rpm_helper() {
+    DEPS_MANAGER="$PKG_MANAGER" \
+    DEPS_REPOSDIR="$RPM_REPO_DIR" \
+    DEPS_CACHEDIR="$RPM_CACHE_DIR" \
+    DEPS_RELEASEVER="$OS_MAJOR" \
+    DEPS_ARCH="$ARCH" \
+    DEPS_VAULT="$RPM_USE_VAULT" \
+    DEPS_PLAN_FILE="$WORK_DIR/rpm-plan" \
+    DEPS_VERBOSE="$VERBOSE" \
+        "$RPM_PYTHON" -Es "$RPM_HELPER" "$@"
+}
+
+rpm_refresh_metadata_after_404() {
+    if [[ "$PKG_MANAGER" == "YUM" ]]; then
+        yum -q --noplugins \
+            --setopt="cachedir=$RPM_CACHE_DIR" \
+            --setopt="reposdir=$RPM_REPO_DIR" \
+            clean metadata >> "$LOG_FILE" 2>&1
+    else
+        dnf -q --noplugins \
+            --setopt="cachedir=$RPM_CACHE_DIR" \
+            --setopt="reposdir=$RPM_REPO_DIR" \
+            clean metadata >> "$LOG_FILE" 2>&1
+    fi
+}
+
+rpm_install_safe() {
+    local packages=("$@")
+    local output before after
+    local count package attempt
+    local rc=0
+    (( $# > 0 )) || return 0
+    (( !CHECK_ONLY )) ||
+        die "仅检查模式禁止安装软件包。"
+    prepare_rpm
+    before="$WORK_DIR/rpm-audit.before"
+    after="$WORK_DIR/rpm-audit.after"
+    rpm_audit_snapshot "$before" ||
+        die "无法确认安装前的 RPM 依赖状态。"
+    output="$(mktemp "$WORK_DIR/rpm-output.XXXXXXXX")" ||
+        die "无法创建 RPM 安装日志。"
+    info "正在核对 $PKG_MANAGER 安装计划并安装缺失的软件包…"
+    for attempt in 1 2; do
+        rc=0
+        rm -f -- "$WORK_DIR/rpm-plan" "$WORK_DIR/rpm-plan.commit"
+        rpm_helper install "${packages[@]}" > "$output" 2>&1 || rc=$?
+        cat "$output" >> "$LOG_FILE"
+        if (( VERBOSE )); then cat "$output"; fi
+        if (( rc == 0 )); then break; fi
+
+        # RPM helper 在下载完成并通过签名校验后才创建 commit 标记。
+        # 只有尚未进入 RPM 写事务、且明确是 HTTP 404 时才刷新元数据重试。
+        if (( attempt == 1 )) &&
+            [[ ! -e "$WORK_DIR/rpm-plan.commit" ]] &&
+            grep -Eiq 'HTTP Error 404|Status code: 404|Curl error \(22\).*404|404 Not Found' "$output"; then
+            warn "$PKG_MANAGER 下载阶段遇到 HTTP 404，正在清理临时仓库元数据并重试；若仓库使用 mirrorlist/metalink，将重新选择镜像。"
+            rpm_refresh_metadata_after_404 ||
+                die "$PKG_MANAGER 元数据刷新失败，已停止重试。"
+            continue
+        fi
+
+        if (( !VERBOSE )); then show_error_log "$output"; fi
+        if grep -Fq 'No suitable package candidate:' "$output"; then
+            die "$OS_PRETTY / $ARCH 对应的软件源缺少所需软件包。"
+        fi
+        die "$PKG_MANAGER 安装失败或事务未通过安全检查。"
+    done
+    [[ -s "$WORK_DIR/rpm-plan" ]] ||
+        die "未获得可验证的 RPM 安装计划。"
+    count="$(
+        awk 'END {print NR+0}' "$WORK_DIR/rpm-plan"
+    )"
+    (( count > 0 )) ||
+        die "RPM 安装事务为空。"
+    IN_TRANSACTION=1
+    for package in "${packages[@]}"; do
+        pkg_installed "$package" ||
+            die "安装后无法验证 $package。"
+    done
+    check_rpm_database ||
+        die "安装后 RPM 数据库读取失败。"
+    rpm_audit_snapshot "$after" ||
+        die "安装后无法检查 RPM 依赖状态。"
+    compare_rpm_audit "$before" "$after"
+    RPM_AUDIT_COUNT="$(
+        awk 'END {print NR+0}' "$after"
+    )"
+    if (( RPM_AUDIT_COUNT > 0 )); then
+        RPM_AUDIT_STATUS="已有 $RPM_AUDIT_COUNT 条诊断记录"
+    else
+        RPM_AUDIT_STATUS="未发现异常"
+    fi
+    rm -f -- "$WORK_DIR/rpm-plan.commit"
+    IN_TRANSACTION=0
+    INSTALL_COUNT=$((INSTALL_COUNT + count))
+    rm -f -- "$output"
+    ok "已安装 $count 个软件包，未发现新增依赖问题。"
+}
+
+# ── 统一安装入口 ──────────────────────────────────
+
+install_packages() {
+    (( $# > 0 )) || return 0
+    if [[ "$OS_FAMILY" == "deb" ]]; then
+        apt_install_safe "$@"
+    else
+        rpm_install_safe "$@"
+    fi
+}
+
+# ── 仓库密钥与 Docker 软件源 ──────────────────────────────────
+
+download_https_file() {
+    local url="$1"
+    local destination="$2"
+    run_logged "下载官方仓库公钥" \
+        curl -q \
+            -fsSL \
+            --retry 3 \
+            --retry-delay 2 \
+            --connect-timeout 10 \
+            --max-time 90 \
+            --proto '=https' \
+            --proto-redir '=https' \
+            --tlsv1.2 \
+            "$url" \
+            -o "$destination" ||
+        die "下载官方仓库公钥失败。"
+    [[ -s "$destination" ]] ||
+        die "下载的公钥文件为空。"
+}
+
+find_gpg() {
+    if command_exists gpg; then
+        printf '%s\n' "gpg"
+    elif command_exists gpg2; then
+        printf '%s\n' "gpg2"
+    else
+        return 1
+    fi
+}
+
+validate_gpg_key() {
+    local file="$1" expected="$2" exported="$3"
+    local gpg home details
+    local -a args
+    [[ -s "$file" && -f "$file" && ! -L "$file" ]] || return 1
+    grep -qx -- '-----BEGIN PGP PUBLIC KEY BLOCK-----' "$file" || return 1
+    grep -qx -- '-----END PGP PUBLIC KEY BLOCK-----' "$file" || return 1
+    gpg="$(find_gpg)" || return 1
+    home="$(mktemp -d "$WORK_DIR/gpg.XXXXXXXX")" || return 1
+    chmod 0700 "$home" || return 1
+    # 直接读取临时公钥环，避免导入用户密钥环或依赖 gpg-agent。
+    args=(timeout -k 2 20 "$gpg" --no-options --batch --no-tty --homedir "$home")
+    "${args[@]}" --dearmor --output "$home/download.gpg" "$file" >> "$LOG_FILE" 2>&1 ||
+        return 1
+    args+=(--no-default-keyring --keyring "$home/download.gpg")
+    details="$("${args[@]}" --with-colons --fingerprint --list-keys 2>> "$LOG_FILE")" ||
+        return 1
+    awk -F: -v expected="$expected" '
+        $1=="pub" { pubs++; primary=1; next }
+        $1=="sub" { primary=0 }
+        $1=="fpr" && primary {
+            if (toupper($10)==expected) valid++
+            primary=0
+        }
+        END { exit !(pubs==1 && valid==1) }
+    ' <<< "$details" || return 1
+    if [[ "$exported" == *.asc ]]; then args+=(--armor); fi
+    "${args[@]}" --export "$expected" > "$exported" 2>> "$LOG_FILE" || return 1
+    [[ -s "$exported" ]]
+}
+
+remove_temporary_docker_entries() {
+    local file tmp
+    # 只修改临时复制的 APT 配置。
+    # 系统原有 sources.list 和 sources.list.d 保持原样。
+    for file in \
+        "$APT_TEMP_DIR/sources.list" \
+        "$APT_TEMP_DIR/sources.list.d/"*.list \
+        "$APT_TEMP_DIR/sources.list.d/"*.sources; do
+        [[ -f "$file" ]] || continue
+        tmp="$(mktemp "$WORK_DIR/source-filter.XXXXXXXX")" ||
+            die "无法创建软件源过滤文件。"
+        case "$file" in
+            *.sources)
+                awk '
+                    BEGIN {
+                        RS=""
+                        ORS="\n\n"
+                    }
+                    {
+                        if ($0 ~ /https?:\/\/download\.docker\.com\/linux\//)
+                            next
+                        print
+                    }
+                ' "$file" > "$tmp" ||
+                    die "无法处理临时 Docker 软件源。"
+                ;;
+            *)
+                awk '
+                    /^[[:space:]]*deb(-src)?[[:space:]]+/ &&
+                    /https?:\/\/download\.docker\.com\/linux\// {
+                        next
+                    }
+                    {
+                        print
+                    }
+                ' "$file" > "$tmp" ||
+                    die "无法处理临时 Docker 软件源。"
+                ;;
+        esac
+        cat "$tmp" > "$file" ||
+            die "无法写入临时 Docker 软件源。"
+        rm -f -- "$tmp"
+    done
+}
+
+# HTTP 404 / 410 才表示对应路径不存在。网络、TLS、签名错误均不得触发换源。
+repo_resource_exists() {
+    local url="$1" code
+    code="$(curl -q -sSL --retry 2 --connect-timeout 10 --max-time 45 \
+        --proto '=https' --proto-redir '=https' --tlsv1.2 \
+        -o /dev/null -w '%{http_code}' "$url" 2>> "$LOG_FILE")" ||
+        die "无法访问 Docker 仓库，请检查网络和 HTTPS 证书。"
+    log_message "HTTP $code $url"
+    case "$code" in
+        200) return 0 ;;
+        404|410) return 1 ;;
+        *) die "Docker 仓库返回 HTTP $code，已停止安装。" ;;
+    esac
+}
+
+configure_apt_docker_repo() {
+    local base key signed_by source
+    (( !APT_DOCKER_READY )) || return 0
+    [[ -n "$OS_CODENAME" ]] || die "缺少发行代号，无法选择对应的 Docker 仓库。"
+    prepare_apt
+    if [[ ! -x /usr/lib/apt/methods/https ]]; then
+        (( !OPTIONAL )) || die "当前 APT 缺少 HTTPS 支持。"
+        apt_install_safe apt-transport-https
+        [[ -x /usr/lib/apt/methods/https ]] || die "APT 的 HTTPS 传输模块仍不可用。"
+    fi
+    info "正在验证 Docker 官方软件源…"
+    base="https://download.docker.com/linux/$OS_ID"
+    key="$APT_TEMP_DIR/keyrings/docker.asc"
+    source="$APT_TEMP_DIR/sources.list.d/install-deps-docker.list"
+    [[ ! -e "$source" ]] || die "临时软件源名称冲突，已停止安装。"
+    if ! find_gpg >/dev/null && dpkg --compare-versions "$APT_VERSION" lt 2.0; then
+        (( !OPTIONAL )) || die "当前 APT 需要 GPG 验证公钥。"
+        apt_install_safe gnupg
+    fi
+    download_https_file "$base/gpg" "$key"
+    if find_gpg >/dev/null; then
+        signed_by="$APT_TEMP_DIR/keyrings/docker.gpg"
+        validate_gpg_key "$key" "$DOCKER_APT_FPR" "$signed_by" ||
+            die "Docker 公钥指纹验证失败。"
+        chmod 0644 "$signed_by"
+    else
+        # 现代 APT 能同时限定密钥文件和主密钥指纹。仅有 ASCII 文件头不能作为验证依据。
+        dpkg --compare-versions "$APT_VERSION" ge 2.0 || die "缺少 GPG，无法核对公钥。"
+        chmod 0644 "$key"
+        signed_by="$key,$DOCKER_APT_FPR"
+    fi
+    printf 'deb [arch=%s signed-by=%s] %s %s stable\n' \
+        "$ARCH" "$signed_by" "$base" "$OS_CODENAME" > "$source"
+    chmod 0644 "$source"
+    APT_UPDATED=0
+    apt_update
+    APT_DOCKER_READY=1
+    ok "Docker 官方仓库签名已验证。"
+}
+
+configure_rpm_docker_repo() {
+    local key source
+    (( !RPM_DOCKER_READY )) || return 0
+    if [[ "$ARCH" == s390x ]]; then
+        if ! repo_resource_exists "$DOCKER_RPM_BASE/$OS_MAJOR/$ARCH/stable/repodata/repomd.xml"; then
+            die "Docker CentOS $OS_MAJOR 仓库没有 $ARCH 索引，请使用已验证的本机 Docker 安装。"
+        fi
+    fi
+    prepare_rpm
+    info "正在配置 Docker 官方软件源…"
+    if ! find_gpg >/dev/null; then
+        if pkg_installed gnupg2 ||
+            pkg_installed gnupg2-minimal; then
+            die "GPG 已登记安装，但公钥检查命令不可用。"
+        fi
+        (( !OPTIONAL )) || die "缺少公钥验证工具，跳过 Buildx。"
+        info "正在补装公钥验证工具…"
+        rpm_install_safe gnupg2
+    fi
+    key="$WORK_DIR/docker-rpm.asc"
+    source="$RPM_REPO_DIR/install-deps-docker.repo"
+    download_https_file "$DOCKER_RPM_BASE/gpg" "$WORK_DIR/docker-rpm-download.asc"
+    validate_gpg_key "$WORK_DIR/docker-rpm-download.asc" "$DOCKER_RPM_FPR" "$key" ||
+        die "Docker RPM 公钥指纹验证失败。"
+    chmod 0644 "$key"
+    [[ ! -e "$source" ]] ||
+        die "临时 Docker 软件源文件名称冲突。"
+    cat > "$source" <<EOF
+[deps-docker-ce-stable]
+name=Docker CE Stable - $ARCH
+baseurl=$DOCKER_RPM_BASE/$OS_MAJOR/$ARCH/stable
+enabled=1
+gpgcheck=1
+gpgkey=file://$key
+sslverify=1
+skip_if_unavailable=0
+metadata_expire=3600
+EOF
+    chmod 0644 "$source"
+    RPM_DOCKER_READY=1
+    ok "Docker 官方公钥指纹验证通过。"
+}
+
+configure_docker_repo() {
+    (( !CHECK_ONLY )) ||
+        die "仅检查模式禁止配置 Docker 软件源。"
+    if [[ "$OS_FAMILY" == "deb" ]]; then
+        configure_apt_docker_repo
+    else
+        configure_rpm_docker_repo
+    fi
+}
+
+# 以不覆盖现有文件的方式持久化已验证的仓库文件。
+persist_root_file() {
+    local source="$1" destination="$2" mode="${3:-0644}"
+    local directory="${destination%/*}" temporary
+    [[ -f "$source" && ! -L "$source" && -s "$source" ]] ||
+        die "持久化源文件无效：$source"
+    [[ ! -L "$directory" ]] ||
+        die "仓库配置目录是符号链接：$directory"
+    if [[ ! -d "$directory" ]]; then
+        mkdir -p -- "$directory" ||
+            die "无法创建仓库配置目录：$directory"
+        chown root:root "$directory" ||
+            die "无法设置仓库配置目录所有者：$directory"
+        chmod 0755 "$directory" ||
+            die "无法设置仓库配置目录权限：$directory"
+    fi
+    validate_root_dir "$directory"
+
+    if [[ -e "$destination" || -L "$destination" ]]; then
+        validate_root_file "$destination"
+        cmp -s -- "$source" "$destination" ||
+            die "持久化目标已存在且内容不同，拒绝覆盖：$destination"
+        return 0
+    fi
+
+    temporary="$(mktemp "$directory/.${destination##*/}.XXXXXXXX")" ||
+        die "无法创建仓库配置临时文件：$destination"
+    cp -- "$source" "$temporary" ||
+        { rm -f -- "$temporary"; die "无法复制仓库配置：$destination"; }
+    chown root:root "$temporary" ||
+        { rm -f -- "$temporary"; die "无法设置仓库文件所有者：$destination"; }
+    chmod "$mode" "$temporary" ||
+        { rm -f -- "$temporary"; die "无法设置仓库文件权限：$destination"; }
+    if ! ln -- "$temporary" "$destination"; then
+        rm -f -- "$temporary"
+        if [[ -f "$destination" && ! -L "$destination" ]] &&
+            cmp -s -- "$source" "$destination"; then
+            return 0
+        fi
+        die "无法安全创建持久化仓库文件：$destination"
+    fi
+    rm -f -- "$temporary"
+    validate_root_file "$destination"
+}
+
+persist_apt_docker_repo() {
+    local base key_source key_destination source_destination signed_by
+    local source_file
+    source_file="$APT_TEMP_DIR/sources.list.d/install-deps-docker.list"
+    [[ -s "$source_file" && -f "$source_file" && ! -L "$source_file" ]] || return 0
+
+    base="https://download.docker.com/linux/$OS_ID"
+    # 用户已有 Docker 官方源时保留其原配置，避免重复仓库条目。
+    if grep -RqsE '^[[:space:]]*(deb[[:space:]]|URIs[[:space:]]*:).*download\.docker\.com/linux/' \
+        /etc/apt/sources.list /etc/apt/sources.list.d 2>/dev/null; then
+        info "检测到系统已有 Docker 官方 APT 源，保留原配置。"
+        return 0
+    fi
+
+    if [[ -s "$APT_TEMP_DIR/keyrings/docker.gpg" ]]; then
+        key_source="$APT_TEMP_DIR/keyrings/docker.gpg"
+        key_destination="/etc/apt/keyrings/install-deps-docker-ce.gpg"
+        signed_by="$key_destination"
+    elif [[ -s "$APT_TEMP_DIR/keyrings/docker.asc" ]]; then
+        key_source="$APT_TEMP_DIR/keyrings/docker.asc"
+        key_destination="/etc/apt/keyrings/install-deps-docker-ce.asc"
+        signed_by="$key_destination,$DOCKER_APT_FPR"
+    else
+        die "未找到已验证的 Docker APT 公钥，不能持久化仓库。"
+    fi
+
+    source_destination="/etc/apt/sources.list.d/install-deps-docker-ce.list"
+    printf 'deb [arch=%s signed-by=%s] %s %s stable\n' \
+        "$ARCH" "$signed_by" "$base" "$OS_CODENAME" \
+        > "$WORK_DIR/docker-persist.list" ||
+        die "无法生成 Docker 持久化 APT 源配置。"
+
+    # 先检查两个目标，避免只写入一半配置。
+    if [[ -e "$key_destination" || -L "$key_destination" ]]; then
+        validate_root_file "$key_destination"
+        cmp -s -- "$key_source" "$key_destination" ||
+            die "Docker APT 密钥目标已存在且内容不同，拒绝覆盖。"
+    fi
+    if [[ -e "$source_destination" || -L "$source_destination" ]]; then
+        validate_root_file "$source_destination"
+        cmp -s -- "$WORK_DIR/docker-persist.list" "$source_destination" ||
+            die "Docker APT 源目标已存在且内容不同，拒绝覆盖。"
+    fi
+
+    persist_root_file "$key_source" "$key_destination" 0644
+    persist_root_file "$WORK_DIR/docker-persist.list" "$source_destination" 0644
+    ok "Docker CE 官方 APT 仓库和已验证公钥已持久化。"
+}
+
+persist_rpm_docker_repo() {
+    local key_source="$WORK_DIR/docker-rpm.asc"
+    local key_destination="/etc/pki/rpm-gpg/RPM-GPG-KEY-install-deps-docker-ce"
+    local source_destination="/etc/yum.repos.d/install-deps-docker-ce.repo"
+
+    [[ -s "$key_source" && -s "$RPM_REPO_DIR/install-deps-docker.repo" ]] || return 0
+    if grep -RqsF "$DOCKER_RPM_BASE/" /etc/yum.repos.d 2>/dev/null; then
+        info "检测到系统已有 Docker 官方 RPM 源，保留原配置。"
+        return 0
+    fi
+
+    cat > "$WORK_DIR/docker-persist.repo" <<EOF
+[deps-docker-ce-stable]
+name=Docker CE Stable - $ARCH
+baseurl=$DOCKER_RPM_BASE/$OS_MAJOR/$ARCH/stable
+enabled=1
+gpgcheck=1
+gpgkey=file://$key_destination
+sslverify=1
+skip_if_unavailable=0
+metadata_expire=3600
+EOF
+    chmod 0600 "$WORK_DIR/docker-persist.repo"
+
+    if [[ -e "$key_destination" || -L "$key_destination" ]]; then
+        validate_root_file "$key_destination"
+        cmp -s -- "$key_source" "$key_destination" ||
+            die "Docker RPM 密钥目标已存在且内容不同，拒绝覆盖。"
+    fi
+    if [[ -e "$source_destination" || -L "$source_destination" ]]; then
+        validate_root_file "$source_destination"
+        cmp -s -- "$WORK_DIR/docker-persist.repo" "$source_destination" ||
+            die "Docker RPM 源目标已存在且内容不同，拒绝覆盖。"
+    fi
+
+    persist_root_file "$key_source" "$key_destination" 0644
+    persist_root_file "$WORK_DIR/docker-persist.repo" "$source_destination" 0644
+    if command_exists restorecon; then
+        restorecon -F "$key_destination" "$source_destination" >/dev/null 2>&1 ||
+            warn "Docker 仓库文件已写入，但 SELinux 文件上下文未能自动刷新。"
+    fi
+    ok "Docker CE 官方 RPM 仓库和已验证公钥已持久化。"
+}
+
+persist_docker_repo() {
+    (( !CHECK_ONLY )) || return 0
+    [[ "$DOCKER_SOURCE" == ce ]] || return 0
+    if [[ "$OS_FAMILY" == deb ]]; then
+        persist_apt_docker_repo
+    else
+        persist_rpm_docker_repo
+    fi
+}
+
+# ── Docker 候选来源与版本 ──────────────────────────────────
+
+candidate_origin_ok() {
+    local mode="$1"
+    local version="$2"
+    local policy="$3"
+    awk \
+        -v candidate="$version" \
+        -v mode="$mode" \
+        -v os="$OS_ID" \
+        -v suite="$OS_CODENAME" \
+        -v arch="$ARCH" '
+        function valid(   url,host,release,component,parts) {
+            if (NF<4 || ($4!=arch && $4!="all"))
+                return 0
+            url=$2
+            sub(/\/$/, "", url)
+            if (mode=="docker")
+                return url=="https://download.docker.com/linux/" os &&
+                       $3==suite "/stable"
+            if (url !~ /^https?:\/\//)
+                return 0
+            sub(/^https?:\/\//, "", url)
+            host=url
+            sub(/\/.*/, "", host)
+            sub(/:(80|443)$/, "", host)
+            if (host !~ /^[a-z0-9.-]+$/)
+                return 0
+            if (os=="debian" &&
+                host !~ /(^|\.)debian\.org$/ &&
+                host!="cloudfront.debian.net")
+                return 0
+            if (os=="ubuntu" && host !~ /(^|\.)ubuntu\.com$/)
+                return 0
+            if (os=="debian" && $3==suite "/updates/main") return 1
+            if (split($3,parts,"/")!=2)
+                return 0
+            release=parts[1]
+            component=parts[2]
+            return (release==suite ||
+                    release==suite "-updates" ||
+                    release==suite "-security" ||
+                    release==suite "-backports") &&
+                    component ~ /^(main|universe)$/
+        }
+        /^[[:space:]]*Version table:/ {
+            table=1
+            next
+        }
+        table && NF {
+            sub(/^[[:space:]]*\*\*\*[[:space:]]+/, "")
+            if (NF>=2 && $2 ~ /^-?[0-9]+$/) {
+                active=("v" $1=="v" candidate)
+                next
+            }
+            if (!active)
+                next
+            if (NF==2 &&
+                $1 ~ /^[0-9]+$/ &&
+                $2=="/var/lib/dpkg/status")
+                next
+            if ($1 !~ /^-?[0-9]+$/ || !valid())
+                bad=1
+            else
+                found=1
+        }
+        END {
+            exit !(found && !bad)
+        }
+    ' <<< "$policy"
+}
+
+verify_apt_candidate() {
+    local package="$1"
+    local mode="$2"
+    local policy candidate
+    VERIFIED_VERSION=""
+    policy="$(apt_cache policy "$package" 2>&1)" ||
+        die "无法查询 $package 的候选版本。"
+    printf '%s\n' "$policy" >> "$LOG_FILE"
+    candidate="$(
+        awk '$1=="Candidate:" {print $2; exit}' <<< "$policy"
+    )"
+    if [[ -z "$candidate" || "$candidate" == "(none)" ]]; then
+        if [[ -z "$policy" ||
+              "$policy" == "N: Unable to locate package $package" ]]; then
+            return 1
+        fi
+        if [[ "$candidate" == "(none)" &&
+              ! "$policy" =~ (^|[[:space:]])[EW]: ]]; then
+            return 1
+        fi
+        die "无法可靠判断 $package 的候选状态。"
+    fi
+    [[ "$candidate" =~ ^[0-9A-Za-z.+:~-]+$ ]] ||
+        die "$package 的候选版本格式异常。"
+    candidate_origin_ok "$mode" "$candidate" "$policy" ||
+        die "$package 的来源、发行代号或架构不符合要求。"
+    VERIFIED_VERSION="$candidate"
+    return 0
+}
+
+# ── Docker 安装渠道与服务 ──────────────────────────────────
+
+require_suite() {
+    [[ -n "$OS_CODENAME" ]] ||
+        die "系统未提供可靠的发行代号，无法选择 Docker 软件包。"
+}
+
+# 返回 1 只表示候选缺失。来源不明、索引异常或签名不符直接报错。
+queue_ce() {
+    local package="$1"
+    if pkg_installed "$package"; then
+        installed "$package"
+        return 0
+    fi
+    if [[ "$OS_FAMILY" == deb ]]; then
+        verify_apt_candidate "$package" docker || return 1
+        DOCKER_PACKAGES+=("$package=$VERIFIED_VERSION")
+    else
+        # YUM / DNF 在同一事务中检查所有候选包，避免反复载入元数据。
+        DOCKER_PACKAGES+=("$package")
+    fi
+}
+
+queue_dist() {
+    local package="$1"
+    verify_apt_candidate "$package" distro || return 1
+    DOCKER_PACKAGES+=("$package=$VERIFIED_VERSION")
+}
+
+queue_distro_compose() {
+    local package
+    for package in docker-compose-v2 docker-compose; do
+        verify_apt_candidate "$package" distro || continue
+        dpkg --compare-versions "${VERIFIED_VERSION#*:}" ge 2 || continue
+        if pkg_installed "$package"; then
+            die "$package 已安装，但 docker compose 不可用，请先检查原有插件。"
+        fi
+        DOCKER_PACKAGES+=("$package=$VERIFIED_VERSION")
+        return 0
+    done
+    die "$OS_CODENAME / $ARCH 的发行版源没有可验证的 Compose 2 或更高版本。"
+}
+
+queue_distro_engine() {
+    DOCKER_PACKAGES=()
+    if (( APT_DOCKER_READY )); then
+        rm -f -- "$APT_TEMP_DIR/sources.list.d/install-deps-docker.list"
+        APT_DOCKER_READY=0
+        APT_UPDATED=0
+    fi
+    info "正在检查 $OS_CODENAME / $ARCH 的发行版 Docker 套件…"
+    apt_update
+    queue_dist docker.io || die "当前发行版和架构没有可用的 docker.io。"
+    # Debian 的新版本将客户端从 docker.io 分包。
+    if verify_apt_candidate docker-cli distro; then
+        DOCKER_PACKAGES+=("docker-cli=$VERIFIED_VERSION")
+    fi
+    queue_distro_compose
+    DOCKER_SOURCE=distro
+}
+
+queue_engine() {
+    local package
+    DOCKER_PACKAGES=()
+    if [[ "$OS_FAMILY" == deb ]]; then
+        require_suite
+        if ! repo_resource_exists "https://download.docker.com/linux/$OS_ID/dists/$OS_CODENAME/Release"; then
+            warn "Docker CE 未提供 $OS_CODENAME 仓库，将核对同版本的发行版软件源。"
+            queue_distro_engine
+            return 0
+        fi
+    fi
+    configure_docker_repo
+    for package in docker-ce docker-ce-cli containerd.io docker-compose-plugin; do
+        if ! queue_ce "$package"; then
+            warn "Docker CE 缺少 $package，将核对同版本的发行版软件源。"
+            queue_distro_engine
+            return 0
+        fi
+    done
+    DOCKER_SOURCE=ce
+}
+
+detect_docker_source() {
+    if pkg_installed docker-ce-cli; then
+        DOCKER_SOURCE=ce
+    elif [[ "$OS_FAMILY" == deb ]] && { pkg_installed docker.io || pkg_installed docker-cli; }; then
+        DOCKER_SOURCE=distro
+    else
+        DOCKER_SOURCE=unknown
+    fi
+}
+
+docker_ready() {
+    timeout -k 2 10 docker info >/dev/null 2>>"$LOG_FILE"
+}
+
+wait_for_docker() {
+    local attempt
+    for ((attempt=1; attempt<=20; attempt++)); do
+        if timeout -k 1 3 docker info >/dev/null 2>>"$LOG_FILE"; then
+            return 0
+        fi
+        if (( attempt < 20 )); then
+            sleep 1
+        fi
+    done
+    return 1
+}
+
+ensure_docker_service() {
+    if docker_ready; then
+        DOCKER_RUNNING=1
+        return 0
+    fi
+    if (( CHECK_ONLY )); then
+        return 1
+    fi
+    is_systemd ||
+        die "当前系统未使用 systemd，无法自动启动 Docker。"
+    timeout -k 5 30 systemctl cat docker.service \
+        >/dev/null 2>&1 ||
+        die "未找到 Docker 服务单元。"
+    info "正在启动 Docker 服务…"
+    run_logged "启动 Docker 服务" \
+        timeout -k 5 100 systemctl start docker ||
+        die "Docker 启动失败，请检查 systemctl status docker。"
+    wait_for_docker ||
+        die "Docker 未按时就绪，请检查 journalctl -u docker。"
+    DOCKER_STARTED=1
+    DOCKER_RUNNING=1
+    return 0
+}
+
+read_docker_versions() {
+    local versions client server
+    versions="$(
+        timeout -k 2 15 docker version \
+            --format '{{.Client.Version}}|{{.Server.Version}}' \
+            2>> "$LOG_FILE"
+    )" || return 1
+    [[ "$versions" == *"|"* ]] || return 1
+    client="${versions%%|*}"
+    server="${versions#*|}"
+    [[ "$client" =~ ^[0-9]+\.[0-9]+[0-9A-Za-z.+:~_-]*$ ]] || return 1
+    [[ "$server" =~ ^[0-9]+\.[0-9]+[0-9A-Za-z.+:~_-]*$ ]] || return 1
+    DOCKER_CLIENT_VERSION="$client"
+    DOCKER_SERVER_VERSION="$server"
+    return 0
+}
+
+check_existing_docker() {
+    local identity
+    DOCKER_AVAILABLE=0
+    if pkg_installed podman-docker; then
+        if (( CHECK_ONLY )); then
+            record_failure "检测到 Podman 的 Docker 兼容层。"
+            return 0
+        fi
+        die "检测到 Podman 的 Docker 兼容层，拒绝替换现有运行时。"
+    fi
+    if ! command_exists docker; then
+        return 0
+    fi
+    if ! identity="$(
+        timeout -k 2 10 docker --version 2>> "$LOG_FILE"
+    )"; then
+        if (( CHECK_ONLY )); then
+            record_failure "docker 命令存在，但无法执行。"
+            return 0
+        fi
+        die "docker 命令存在，但无法执行。"
+    fi
+    if [[ "${identity,,}" == *"podman"* ]]; then
+        if (( CHECK_ONLY )); then
+            record_failure "当前 docker 命令指向 Podman。"
+            return 0
+        fi
+        die "当前 docker 命令指向 Podman，拒绝自动替换。"
+    fi
+    [[ "$identity" =~ ^Docker[[:space:]]+version[[:space:]]+[0-9]+\. ]] || {
+        if (( CHECK_ONLY )); then
+            record_failure "无法识别当前 docker 命令。"
+            return 0
+        fi
+        die "无法确认现有 Docker CLI 的身份。"
+    }
+    DOCKER_AVAILABLE=1
+    if [[ "$identity" =~ ([0-9]+\.[0-9]+\.[0-9]+) ]]; then
+        DOCKER_CLIENT_VERSION="${BASH_REMATCH[1]}"
+    fi
+}
+
+install_docker_engine() {
+    local package
+    local conflicts=(docker-ce docker-ce-cli)
+    (( !CHECK_ONLY )) || die "仅检查模式不安装 Docker。"
+    is_systemd || die "新装 Docker 需要运行中的 systemd。"
+    if [[ "$OS_FAMILY" == deb ]]; then
+        conflicts+=(docker.io docker-cli)
+    else
+        conflicts+=(docker docker-client docker-common docker-engine docker-latest docker-client-latest)
+    fi
+    for package in "${conflicts[@]}"; do
+        if pkg_installed "$package"; then
+            die "已安装 $package，但 docker 命令不可用。请先检查现有安装。"
+        fi
+    done
+    if command_exists dockerd || [[ -S /var/run/docker.sock ]]; then
+        die "检测到已有 Docker 服务或套接字，已停止自动安装。"
+    fi
+    info "正在查找适用于 $OS_PRETTY / $ARCH 的 Docker 软件包…"
+    queue_engine
+    (( ${#DOCKER_PACKAGES[@]} > 0 )) || die "没有可验证的 Docker 安装计划。"
+    install_packages "${DOCKER_PACKAGES[@]}"
+    persist_docker_repo
+    hash -r
+    check_existing_docker
+    (( DOCKER_AVAILABLE )) || die "安装后找不到可用的 Docker 客户端。"
+    DOCKER_FRESH=1
+    run_logged "设置 Docker 开机启动" timeout -k 5 100 systemctl enable docker ||
+        die "Docker 已安装，设置开机启动失败。"
+    ok "Docker 已安装并启用开机启动。"
+}
+
+check_engine() {
+    check_existing_docker
+    if (( !DOCKER_AVAILABLE )); then
+        if (( CHECK_ONLY )); then
+            if ! command_exists docker && ! pkg_installed podman-docker; then
+                missing "Docker Engine"
+                ERROR_COUNT=$((ERROR_COUNT + 1))
+            fi
+            return 0
+        fi
+        install_docker_engine
+    fi
+    if ! ensure_docker_service; then
+        if (( EUID != 0 )) && [[ -S /var/run/docker.sock && ! -w /var/run/docker.sock ]]; then
+            record_failure "当前用户无权访问 Docker 套接字，可用 sudo 重新检查。"
+        else
+            record_failure "Docker 服务未运行或本机套接字不可用。"
+        fi
+        return 0
+    fi
+    if ! read_docker_versions; then
+        if (( CHECK_ONLY )); then
+            record_failure "无法读取 Docker 客户端或服务端版本。"
+            return 0
+        fi
+        die "无法读取 Docker 客户端或服务端版本。"
+    fi
+    if [[ "$DOCKER_CLIENT_VERSION" != "$DOCKER_SERVER_VERSION" ]]; then
+        ui_field "客户端版本" "$DOCKER_CLIENT_VERSION"
+        ui_field "服务端版本" "$DOCKER_SERVER_VERSION"
+        warn "Docker 版本不一致，保留现有安装。"
+    else
+        installed "Docker Engine $DOCKER_SERVER_VERSION"
+    fi
+    ok "本机 Docker 服务可用"
+}
+
+# ── Compose 与 Buildx 版本识别 ──────────────────────────────────
+
+unknown_plugin() {
+    local text="${1,,}" name="$2"
+    case "$text" in
+        *"$name"*"not a docker command"*|*"unknown command"*"$name"*|\
+        *"unknown subcommand"*"$name"*|*"$name"*"is not a valid docker command"*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+probe_compose() {
+    local output rc line major
+    local version_re='^[[:space:]]*([Dd]ocker[[:space:]]+[Cc]ompose[[:space:]]+([Vv]ersion[[:space:]]+)?)?v?(([0-9]+)\.[0-9]+(\.[0-9]+)?([+~._-][0-9A-Za-z.+~_-]+)?)([[:space:]]|$)'
+    COMPOSE_STATE=unavailable
+    COMPOSE_VERSION=""
+    if output="$(timeout -k 2 10 docker compose version 2>&1)"; then
+        while IFS= read -r line; do
+            if [[ "$line" =~ $version_re ]]; then
+                COMPOSE_VERSION="${BASH_REMATCH[3]}"
+                major="${BASH_REMATCH[4]}"
+                if [[ "$major" =~ ^([2-9]|[1-9][0-9]+)$ ]]; then
+                    COMPOSE_STATE=ready
+                else
+                    COMPOSE_STATE=too-old
+                fi
+                return 0
+            fi
+        done <<< "$output"
+    else
+        rc=$?
+        if (( rc < 124 )) && unknown_plugin "$output" compose &&
+            ! pkg_installed docker-compose-plugin && ! pkg_installed docker-compose-v2; then
+            COMPOSE_STATE=missing
+        fi
+    fi
+    log_message "Compose $COMPOSE_STATE  $output"
+}
+
+probe_buildx() {
+    local output rc line
+    local version_re='^[[:space:]]*((github\.com/docker/buildx|[Dd]ocker [Bb]uildx|[Bb]uildx)[[:space:]]+)?(version[[:space:]]+)?v?([0-9]+\.[0-9]+[0-9A-Za-z.+:~_-]*)([[:space:]]|$)'
+    BUILDX_STATE=unavailable
+    BUILDX_VERSION=""
+    if output="$(timeout -k 2 10 docker buildx version 2>&1)"; then
+        while IFS= read -r line; do
+            if [[ "$line" =~ $version_re ]]; then
+                BUILDX_VERSION="${BASH_REMATCH[4]}"
+                BUILDX_STATE=ready
+                BUILDX_DETAIL=""
+                return 0
+            fi
+        done <<< "$output"
+        BUILDX_DETAIL="版本无法识别"
+    else
+        rc=$?
+        if (( rc >= 124 )); then
+            BUILDX_DETAIL="检查超时或命令不可用"
+        elif pkg_installed docker-buildx-plugin || pkg_installed docker-buildx; then
+            BUILDX_DETAIL="已安装但无法调用"
+        elif unknown_plugin "$output" buildx; then
+            BUILDX_STATE=missing
+            BUILDX_DETAIL="未安装"
+        else
+            BUILDX_DETAIL="状态未知"
+        fi
+    fi
+    log_message "Buildx $BUILDX_STATE  $output"
+}
+
+install_compose() {
+    DOCKER_PACKAGES=()
+    detect_docker_source
+    case "$DOCKER_SOURCE" in
+        ce)
+            configure_docker_repo
+            queue_ce docker-compose-plugin || die "当前 Docker CE 仓库没有 Compose 插件。"
+            ;;
+        distro)
+            require_suite
+            apt_update
+            queue_distro_compose
+            ;;
+        *) die "无法确认 Docker 来源，请按原安装渠道补装 Compose 2 或更高版本。" ;;
+    esac
+    install_packages "${DOCKER_PACKAGES[@]}"
+    persist_docker_repo
+    probe_compose
+    [[ "$COMPOSE_STATE" == ready ]] || die "安装后仍无法调用 docker compose，请检查插件路径。"
+    installed "Docker Compose $COMPOSE_VERSION"
+}
+
+check_plugins() {
+    if (( !DOCKER_AVAILABLE )); then
+        ui_line 33 跳过 "Docker 客户端不可用，未检查插件。"
+        return 0
+    fi
+    probe_compose
+    case "$COMPOSE_STATE" in
+        ready) installed "Docker Compose $COMPOSE_VERSION" ;;
+        missing)
+            missing "Docker Compose（必需）"
+            if (( CHECK_ONLY )); then
+                ERROR_COUNT=$((ERROR_COUNT + 1))
+            else
+                install_compose
+            fi
+            ;;
+        too-old)
+            if (( CHECK_ONLY )); then
+                record_failure "Compose $COMPOSE_VERSION 版本过低，至少需要版本 2。"
+            else
+                die "Compose $COMPOSE_VERSION 版本过低，请按原安装渠道更新。"
+            fi
+            ;;
+        *)
+            if (( CHECK_ONLY )); then
+                record_failure "无法验证 docker compose version 的输出。"
+            else
+                die "无法确认 Compose 状态，已保留现有插件。"
+            fi
+            ;;
+    esac
+    probe_buildx
+    if [[ "$BUILDX_STATE" == missing ]] && (( !CHECK_ONLY )); then
+        try_buildx
+        probe_buildx
+    fi
+    if [[ "$BUILDX_STATE" == ready ]]; then
+        installed "Docker Buildx $BUILDX_VERSION"
+    else
+        warn "Buildx $BUILDX_DETAIL，部分镜像构建功能可能受限。"
+        BUILDX_WARNED=1
+    fi
+}
+
+# ── Buildx 独立安装 ──────────────────────────────────
+
+# Buildx 与必需项分开处理。仓库无包或计划冲突只给出提示。
+# 一旦进入实际写入阶段，任何失败都会停止，避免误报安装成功。
+# shellcheck disable=SC2329  # 子进程的 EXIT 处理函数
+finish_optional() {
+    local rc="$1"
+    trap - EXIT ERR
+    set +e
+    if [[ -n "$APT_TEMP_DIR" && "$APT_TEMP_DIR" != "$previous_apt_dir" ]]; then
+        rm -rf --one-file-system -- "$APT_TEMP_DIR" || exit 1
+    fi
+    if (( rc >= 128 || IN_TRANSACTION )) || [[ -e "$WORK_DIR/rpm-plan.commit" ]]; then
+        printf 'failed\n' > "$WORK_DIR/buildx-status" || exit 1
+    elif (( rc != 0 )); then
+        printf 'skipped\n' > "$WORK_DIR/buildx-status" || exit 1
+    else
+        printf 'done\n' > "$WORK_DIR/buildx-status" || exit 1
+    fi
+    exit 0
+}
+
+try_buildx() {
+    local previous_apt_dir="$APT_TEMP_DIR" count source status rpm_count
+    detect_docker_source
+    if [[ "$DOCKER_SOURCE" == unknown ]]; then
+        info "Docker 安装渠道未知，已跳过 Buildx 自动安装。"
+        return 0
+    fi
+    info "正在检查可选的 Buildx 安装计划…"
+    (
+        trap - ERR
+        trap 'finish_optional "$?"' EXIT
+        OPTIONAL=1
+        DOCKER_PACKAGES=()
+        if [[ "$DOCKER_SOURCE" == ce ]]; then
+            configure_docker_repo
+            queue_ce docker-buildx-plugin || die "Docker CE 仓库未提供 Buildx。"
+        else
+            require_suite
+            apt_update
+            queue_dist docker-buildx || die "发行版仓库未提供 Buildx。"
+        fi
+        install_packages "${DOCKER_PACKAGES[@]}"
+        persist_docker_repo
+        if [[ "$DOCKER_SOURCE" == ce ]]; then SOURCE_MODE="$SOURCE_MODE + Docker CE"; fi
+        printf '%s\n%s\n%s\n' "$INSTALL_COUNT" "$SOURCE_MODE" "$RPM_AUDIT_COUNT" > "$WORK_DIR/buildx-result"
+    ) > "$WORK_DIR/buildx-output" 2>&1
+    cat "$WORK_DIR/buildx-output" >> "$LOG_FILE"
+    if (( VERBOSE )); then cat "$WORK_DIR/buildx-output"; fi
+    if [[ ! -f "$WORK_DIR/buildx-status" ||
+          -L "$WORK_DIR/buildx-status" ||
+          ! -r "$WORK_DIR/buildx-status" ]]; then
+        die "Buildx 状态文件缺失或不可读取。"
+    fi
+    status="$(<"$WORK_DIR/buildx-status")" ||
+        die "无法读取 Buildx 安装状态。"
+    case "$status" in
+        done|skipped|failed) ;;
+        *) die "Buildx 状态文件内容异常，已停止后续处理。" ;;
+    esac
+    case "$status" in
+        done)
+            { read -r count && read -r source && read -r rpm_count; } < "$WORK_DIR/buildx-result" ||
+                die "无法读取 Buildx 安装结果。"
+            [[ "$count" =~ ^[0-9]+$ && -n "$source" && "$rpm_count" =~ ^[0-9]+$ ]] ||
+                die "无法确认 Buildx 安装结果。"
+            INSTALL_COUNT="$count"
+            SOURCE_MODE="$source"
+            RPM_AUDIT_COUNT="$rpm_count"
+            if (( RPM_AUDIT_COUNT )); then
+                RPM_AUDIT_STATUS="已有 $RPM_AUDIT_COUNT 条诊断记录"
+            fi
+            ;;
+        skipped) info "已跳过 Buildx 补装，可用 --verbose 查看原因。" ;;
+        *)
+            if (( !VERBOSE )); then show_error_log "$WORK_DIR/buildx-output"; fi
+            die "Buildx 安装中断，请先核实软件包状态。"
+            ;;
+    esac
+}
+
+# ── 执行流程 ──────────────────────────────────
+
+check_system() {
+    local mode="检查并补装"
+    if (( CHECK_ONLY )); then mode="仅检查"; fi
+    ui_title "系统依赖" "v$SCRIPT_VERSION"
+    ui_step 1 "系统环境"
+    ui_field "运行模式" "$mode"
+    ui_field "操作系统" "$OS_PRETTY"
+    ui_field "系统架构" "$ARCH"
+    ui_field "包管理器" "$PKG_MANAGER"
+    log_message "OS=$OS_ID VERSION=$OS_VERSION SUITE=$OS_CODENAME ARCH=$ARCH MODE=$mode"
+    if [[ "$OS_FAMILY" == deb ]]; then
+        if ! deb_pkg_installed dpkg; then
+            if (( CHECK_ONLY )); then
+                record_failure "dpkg 数据库中找不到 dpkg 本身，无法确认包状态。"
+                BASE_UNKNOWN=1
+            else
+                die "无法确认 dpkg 数据库完整性，已停止安装。"
+            fi
+        elif check_dpkg_state; then
+            ok "软件包状态正常"
+        elif (( CHECK_ONLY )); then
+            record_failure "APT 或 dpkg 状态异常，请查看详细日志。"
+        else
+            die "APT 或 dpkg 状态异常，请先检查 dpkg --audit 和 apt-get check。"
+        fi
+        if [[ -z "$OS_CODENAME" ]]; then
+            warn "缺少发行代号，无法自动选择 Docker 仓库。"
+        fi
+    else
+        check_rpm_database || die "无法读取 RPM 数据库。"
+        initial_rpm_audit
+        if (( !RPM_AUDIT_AVAILABLE && CHECK_ONLY )); then
+            record_failure "未完成 RPM 依赖检查，请查看详细日志。"
+        fi
+        if (( RPM_AUDIT_AVAILABLE && !RPM_AUDIT_COUNT )); then
+            ok "软件包状态正常"
+        fi
+        if (( RPM_USE_VAULT )); then
+            warn "此版本已停止维护，补装时使用 CentOS Vault 归档源。"
+        elif (( OS_MAJOR < 7 )); then
+            warn "此版本仅可检查现有依赖，自动安装需要兼容的 YUM 或 DNF。"
+        fi
+        if [[ "$ARCH" == s390x ]]; then
+            warn "CentOS 的 Docker CE 仓库可能缺少 s390x 软件包。"
+        fi
+    fi
+}
+
+check_base() {
+    local package reason desc
+    local -a packages=()
+    if (( BASE_UNKNOWN )); then
+        ui_line 33 跳过 "包数据库不可用，未判断基础依赖。"
+        return 0
+    fi
+    for package in "${BASE_PACKAGES[@]}"; do
+        if ! base_pkg_installed "$package"; then
+            missing "$package"
+            MISSING_PACKAGES+=("$package")
+            if (( CHECK_ONLY )); then
+                ERROR_COUNT=$((ERROR_COUNT + 1))
+            elif [[ "$OS_ID:$OS_MAJOR:$package" == centos:8:python3 ]]; then
+                packages+=(python36)
+            else
+                packages+=("$package")
+            fi
+            continue
+        fi
+        if ! base_command_valid "$package"; then
+            reason="$package 已安装，但命令不可用"
+            if [[ "$package" == ca-certificates ]]; then
+                reason="CA 证书文件缺失、为空或不可读"
+            fi
+            if (( CHECK_ONLY )); then
+                record_failure "$reason"
+                BASE_ERRORS=$((BASE_ERRORS + 1))
+                continue
+            fi
+            die "$reason，请先修复。"
+        fi
+        desc="$package"
+        if [[ "$OS_FAMILY" == rpm ]]; then
+            case "$package" in
+                curl) pkg_installed curl || desc="curl（curl-minimal）" ;;
+                git) pkg_installed git || desc="git（git-core）" ;;
+            esac
+        fi
+        installed "$desc"
+    done
+    if (( !CHECK_ONLY && ${#packages[@]} )); then
+        info "正在补装 ${#packages[@]} 项基础依赖…"
+        install_packages "${packages[@]}"
+        hash -r
+        for package in "${MISSING_PACKAGES[@]}"; do
+            if ! base_pkg_installed "$package" || ! base_command_valid "$package"; then
+                die "补装后 $package 仍不可用。"
+            fi
+        done
+        MISSING_PACKAGES=()
+    fi
+}
+
+final_check() {
+    local package
+    if (( !CHECK_ONLY )); then
+        for package in "${BASE_PACKAGES[@]}"; do
+            if ! base_pkg_installed "$package" || ! base_command_valid "$package"; then
+                die "最终检查失败，$package 不可用。"
+            fi
+        done
+        if ! docker_ready || ! read_docker_versions; then
+            die "最终检查失败，本机 Docker 服务不可用。"
+        fi
+        probe_compose
+        [[ "$COMPOSE_STATE" == ready ]] || die "最终检查失败，Compose 2 或更高版本不可用。"
+        probe_buildx
+        if [[ "$BUILDX_STATE" != ready ]] && (( !BUILDX_WARNED )); then
+            warn "Buildx $BUILDX_DETAIL，部分镜像构建功能可能受限。"
+        fi
+    fi
+}
+
+show_result() {
+    local n=$((${#MISSING_PACKAGES[@]} + BASE_ERRORS)) service
+    local display_source="$SOURCE_MODE"
+    ui_step 5 "检查结果"
+    ui_rule
+    if (( BASE_UNKNOWN )); then
+        ui_field "基础依赖" "无法确认" 33
+    elif (( n )); then
+        ui_field "基础依赖" "$n 项未通过" 31
+    else
+        ui_field "基础依赖" "4 项就绪" 32
+    fi
+    if (( DOCKER_RUNNING )) && [[ -n "$DOCKER_SERVER_VERSION" ]]; then
+        service="运行中  $DOCKER_SERVER_VERSION"
+        ui_field "Docker 服务" "$service" 32
+    elif (( DOCKER_RUNNING )); then
+        ui_field "Docker 服务" "已连接，版本未知" 31
+    elif (( DOCKER_AVAILABLE )); then
+        ui_field "Docker 服务" "无法连接" 31
+    else
+        ui_field "Docker 服务" "客户端不可用" 31
+    fi
+    case "$COMPOSE_STATE" in
+        ready) ui_field "Compose" "$COMPOSE_VERSION" 32 ;;
+        too-old) ui_field "Compose" "$COMPOSE_VERSION（版本过低）" 31 ;;
+        missing) ui_field "Compose" "未安装" 31 ;;
+        unchecked) ui_field "Compose" "未检查" 33 ;;
+        *) ui_field "Compose" "不可用" 31 ;;
+    esac
+    case "$BUILDX_STATE" in
+        ready) ui_field "Buildx" "$BUILDX_VERSION" 32 ;;
+        unchecked) ui_field "Buildx" "未检查" 33 ;;
+        *) ui_field "Buildx" "$BUILDX_DETAIL（推荐项）" 33 ;;
+    esac
+    if (( !CHECK_ONLY )); then
+        ui_field "新增软件包" "$INSTALL_COUNT 个"
+        if (( DOCKER_FRESH )); then
+            ui_field "开机启动" "已启用"
+        elif (( DOCKER_STARTED )); then
+            ui_field "本次操作" "已启动原有 Docker 服务"
+        fi
+        if [[ "$display_source" != 未使用 ]]; then
+            if (( APT_DOCKER_READY || RPM_DOCKER_READY )) && [[ "$display_source" != *" + Docker CE" ]]; then
+                display_source="$display_source + Docker CE"
+            fi
+            ui_field "安装软件源" "$display_source"
+        fi
+    fi
+    if [[ "$OS_FAMILY" == rpm ]] && (( RPM_AUDIT_COUNT || !RPM_AUDIT_AVAILABLE )); then
+        ui_field "RPM 诊断" "$RPM_AUDIT_STATUS" 33
+    fi
+    if (( WARNING_COUNT )); then ui_field "注意事项" "$WARNING_COUNT 条" 33; fi
+    ui_rule
+    if (( ERROR_COUNT )); then
+        err "$ERROR_COUNT 项检查未通过，请查看上方提示。"
+        printf '\n'
+        exit 2
+    elif (( CHECK_ONLY )); then
+        ok "必需项均已通过，未执行安装。"
+    elif (( INSTALL_COUNT )); then
+        ok "安装完成，必需项均已就绪。"
+    else
+        ok "必需项均已就绪，无需补装。"
+    fi
+    printf '\n'
+}
+
+main() {
+    init_ui
+    parse_args "$@"
+    trap 'on_error "$?" "$LINENO" "${FUNCNAME[0]:-main}"' ERR
+    trap cleanup EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    trap 'exit 129' HUP
+    if (( !CHECK_ONLY && EUID != 0 )); then
+        die "安装需要 root 权限。仅检查请使用 --check。"
+    fi
+    detect_os
+    init_environment
+    check_system
+    ui_step 2 "基础依赖"
+    check_base
+    ui_step 3 "Docker 引擎"
+    check_engine
+    ui_step 4 "Docker 插件"
+    check_plugins
+    if (( !CHECK_ONLY )); then
+        detect_docker_source
+        persist_docker_repo
+    fi
+    final_check
+    show_result
+}
+
+main "$@"
