@@ -801,14 +801,17 @@ check_rpm_database() {
     [[ -s "$WORK_DIR/rpm-packages" ]]
 }
 
-rpm_audit_snapshot() {
+rpm_audit_snapshot() (
     local destination="$1"
-    local raw normalized
+    local raw="" normalized=""
     local rc=0
+    trap 'rm -f -- "${raw:-}" "${normalized:-}"' EXIT
     raw="$(mktemp "$WORK_DIR/rpm-audit.XXXXXXXX")" ||
         return 1
-    normalized="$(mktemp "$WORK_DIR/rpm-normalized.XXXXXXXX")" ||
+    normalized="$(mktemp "$WORK_DIR/rpm-normalized.XXXXXXXX")" || {
+        rm -f -- "$raw"
         return 1
+    }
     local cache_opt=("--setopt=cachedir=$WORK_DIR/rpm-audit-cache")
     if [[ "$PKG_MANAGER" == "YUM" ]]; then
         yum \
@@ -879,9 +882,8 @@ rpm_audit_snapshot() {
     fi
     sort -u "$normalized" > "$destination" ||
         return 1
-    rm -f -- "$raw" "$normalized"
     return 0
-}
+)
 
 initial_rpm_audit() {
     local snapshot="$WORK_DIR/rpm-audit.initial"
@@ -2689,7 +2691,17 @@ try_buildx() {
     ) > "$WORK_DIR/buildx-output" 2>&1
     cat "$WORK_DIR/buildx-output" >> "$LOG_FILE"
     if (( VERBOSE )); then cat "$WORK_DIR/buildx-output"; fi
-    status="$(<"$WORK_DIR/buildx-status")" || die "无法确认 Buildx 安装状态。"
+    if [[ ! -f "$WORK_DIR/buildx-status" ||
+          -L "$WORK_DIR/buildx-status" ||
+          ! -r "$WORK_DIR/buildx-status" ]]; then
+        die "Buildx 状态文件缺失或不可读取。"
+    fi
+    status="$(<"$WORK_DIR/buildx-status")" ||
+        die "无法读取 Buildx 安装状态。"
+    case "$status" in
+        done|skipped|failed) ;;
+        *) die "Buildx 状态文件内容异常，已停止后续处理。" ;;
+    esac
     case "$status" in
         done)
             { read -r count && read -r source && read -r rpm_count; } < "$WORK_DIR/buildx-result" ||
@@ -2837,6 +2849,7 @@ final_check() {
 
 show_result() {
     local n=$((${#MISSING_PACKAGES[@]} + BASE_ERRORS)) service
+    local display_source="$SOURCE_MODE"
     ui_step 5 "检查结果"
     ui_rule
     if (( BASE_UNKNOWN )); then
@@ -2875,11 +2888,11 @@ show_result() {
         elif (( DOCKER_STARTED )); then
             ui_field "本次操作" "已启动原有 Docker 服务"
         fi
-        if [[ "$SOURCE_MODE" != 未使用 ]]; then
-            if (( APT_DOCKER_READY || RPM_DOCKER_READY )) && [[ "$SOURCE_MODE" != *" + Docker CE" ]]; then
-                SOURCE_MODE="$SOURCE_MODE + Docker CE"
+        if [[ "$display_source" != 未使用 ]]; then
+            if (( APT_DOCKER_READY || RPM_DOCKER_READY )) && [[ "$display_source" != *" + Docker CE" ]]; then
+                display_source="$display_source + Docker CE"
             fi
-            ui_field "安装软件源" "$SOURCE_MODE"
+            ui_field "安装软件源" "$display_source"
         fi
     fi
     if [[ "$OS_FAMILY" == rpm ]] && (( RPM_AUDIT_COUNT || !RPM_AUDIT_AVAILABLE )); then
