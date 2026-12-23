@@ -73,7 +73,7 @@ bash /root/akdns.sh
 ### 系统清理工具
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/manfly17/xboard-node-tools/main/sys-clean-4.4.sh \
+curl -fsSL https://raw.githubusercontent.com/manfly17/xboard-node-tools/main/sys-clean-4.5.sh \
   -o /root/sys-clean.sh && \
 chmod +x /root/sys-clean.sh && \
 bash /root/sys-clean.sh
@@ -109,7 +109,7 @@ bash /root/fix-time.sh
 安装内容包括 Docker CE、Docker CLI、containerd、Docker Buildx、Docker Compose V2，以及 ca-certificates、curl、git、python3。脚本会优先保留已有 Docker 组件和依赖，不主动升级或替换。
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/manfly17/xboard-node-tools/main/install-deps-2.3.sh \
+curl -fsSL https://raw.githubusercontent.com/manfly17/xboard-node-tools/main/install-deps-2.4.sh \
   -o /root/install-deps.sh && \
 chmod +x /root/install-deps.sh && \
 bash /root/install-deps.sh
