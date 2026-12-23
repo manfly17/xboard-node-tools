@@ -1263,7 +1263,7 @@ PYAPTARCHIVE
     }
     if (( count > 0 )); then
         SOURCE_MODE="Debian 官方归档（404 自动回退，系统源已修复）"
-        warn "已将 Bullseye Security 官方归档地址写回系统软件源；未创建备份文件。"
+        ok "已将 Bullseye Security 官方归档地址写回系统软件源。"
     fi
     return 0
 }
