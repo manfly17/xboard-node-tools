@@ -3,7 +3,7 @@
 #
 # Linux VPS 系统清理工具
 # Version: 4.5
-# Revision: 1
+# Revision: 3
 #
 # Debian / Ubuntu / CentOS Linux / CentOS Stream
 # 按系统标识、包管理器和本地命令判断能力，不限制发行版本号。
@@ -28,7 +28,7 @@ if (( BASH_VERSINFO[0] < 4 )); then
 fi
 
 set -Eeuo pipefail
-readonly SCRIPT_VERSION="4.5-r2"
+readonly SCRIPT_VERSION="4.5-r4"
 readonly SCRIPT_NAME="Linux VPS 系统清理工具"
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin:/usr/local/sbin:/usr/local/bin
 export SYSTEMD_PAGER=cat SYSTEMD_COLORS=0
@@ -241,6 +241,7 @@ confirm() {
 }
 
 format_size() {
+    [[ "${1:-}" =~ ^[0-9]+$ ]] || { echo "0B"; return 0; }
     if command -v numfmt >/dev/null 2>&1; then
         numfmt --to=iec --suffix=B "$1" 2>/dev/null || echo "${1}B"
     else
@@ -412,6 +413,7 @@ has_systemd() {
 }
 
 environment_check() {
+    # select_python 通过 Bash 动态作用域写入此局部 SCAN_PYTHON，避免污染全局扫描状态。
     local cmd="$PKG_MANAGER" SCAN_PYTHON="" missing="" helper
     ui_title "环境检查" "v$SCRIPT_VERSION"
     ui_field "操作系统" "$OS_NAME"
@@ -444,12 +446,18 @@ environment_check() {
 
 # 清理脚本仅管理本机 Docker。拒绝远端环境，后续调用固定同一本地 socket。
 docker_cli() {
-    local limit=35
+    local limit=35 socket=/var/run/docker.sock
     case " $* " in
         *" prune "*|*" rm "*|*" system df "*) limit=300 ;;
     esac
+    # 显式指定受支持的本机 socket 时保持一致；未指定时按实际存在的 socket 选择。
+    case "${DOCKER_HOST:-}" in
+        unix:///var/run/docker.sock) socket=/var/run/docker.sock ;;
+        unix:///run/docker.sock) socket=/run/docker.sock ;;
+        *) if [[ ! -S "$socket" && -S /run/docker.sock ]]; then socket=/run/docker.sock; fi ;;
+    esac
     timeout -k 5 "$limit" env -u DOCKER_CONTEXT -u DOCKER_TLS -u BUILDKIT_HOST -u DOCKER_TLS_VERIFY -u DOCKER_CERT_PATH \
-        DOCKER_HOST=unix:///var/run/docker.sock docker "$@"
+        DOCKER_HOST="unix://$socket" docker "$@"
 }
 
 # 新建计划只提示缺少的命令；执行时仍要校验本机 context 和守护进程。
@@ -595,6 +603,7 @@ get_path_size_bytes() {
 
 # 直接读 /proc 的 NUL 分隔参数，避免为每个进程启动一次 tr。
 application_manager_running() {
+    # 仅识别本工具已支持的 AriNode / XBoard 默认进程名；自定义改名进程不在既有识别范围内。
     local group="$1" file arg
     [[ -r /proc/self/cmdline ]] || return 0
     for file in /proc/[0-9]*/cmdline; do
@@ -1192,8 +1201,10 @@ PYTOP
 # 将已审核的动作交给 APT。模拟后依赖仍可能变化，因此在调用 dpkg 前再次核对实际计划。
 # 使用发行版提供的 awk 读取协议 v3，不执行 /run 下的文件（兼容 noexec）。
 prepare_apt_guard() {
-    local operation="$1" simulation="$2" dir="$3" native
+    local operation="$1" simulation="$2" dir="$3" native awk_bin
     native="$(dpkg --print-architecture)" || return 1
+    awk_bin="$(type -P awk 2>/dev/null)" || return 1
+    [[ "$awk_bin" == /* && -x "$awk_bin" && "$awk_bin" =~ ^/[A-Za-z0-9._/+:-]+$ ]] || return 1
     [[ "$native" =~ ^[a-z0-9-]+$ ]] || return 1
     [[ "$operation" == remove ]] || return 1
     LC_ALL=C awk -v native="$native" '
@@ -1236,9 +1247,9 @@ NR == 1 { if ($0 != "VERSION 3") reject(); next }
 END { if (!actions || bad || seen != expected) exit 1 }
 GUARD
     APT_GUARD_OPTIONS=(
-        -o "DPkg::Pre-Install-Pkgs::=/usr/bin/awk -v plan=$dir/plan -v native=$native -f $dir/guard.awk"
-        -o 'DPkg::Tools::options::/usr/bin/awk::Version=3'
-        -o 'DPkg::Tools::options::/usr/bin/awk::InfoFD=0'
+        -o "DPkg::Pre-Install-Pkgs::=$awk_bin -v plan=$dir/plan -v native=$native -f $dir/guard.awk"
+        -o "DPkg::Tools::options::$awk_bin::Version=3"
+        -o "DPkg::Tools::options::$awk_bin::InfoFD=0"
     )
 }
 
@@ -1503,6 +1514,35 @@ def main():
     root_stat = os.fstat(fd)
     mnt = mount_id(fd)
     if action == "apply":
+        # 先锁定当前 lists 目录，再读取审核计划；避免读取计划期间与 APT 更新并发。
+        lock = os.open("lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK,
+                       0o640, dir_fd=fd)
+        st = os.fstat(lock)
+        if (not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or
+                st.st_uid != 0 or mount_id(lock) != mnt):
+            raise OSError("APT 索引锁异常")
+        fcntl.lockf(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        locked_root = os.fstat(fd)
+        if ([locked_root.st_dev, locked_root.st_ino, locked_root.st_mode] !=
+                [root_stat.st_dev, root_stat.st_ino, root_stat.st_mode] or mount_id(fd) != mnt):
+            raise OSError("APT 索引根目录在加锁后发生变化")
+        # 再从当前路径打开一次，确认持锁的目录仍是 /var/lib/apt/lists 当前指向的目录。
+        path_fd = os.open("/", flags)
+        try:
+            for part in ("var", "lib", "apt", "lists"):
+                nxt = os.open(part, flags, dir_fd=path_fd)
+                os.close(path_fd)
+                path_fd = nxt
+            current_root = os.fstat(path_fd)
+            if ([current_root.st_dev, current_root.st_ino, current_root.st_mode] !=
+                    [root_stat.st_dev, root_stat.st_ino, root_stat.st_mode] or
+                    mount_id(path_fd) != mnt):
+                raise OSError("APT 索引目录路径在加锁后已被替换")
+        finally:
+            os.close(path_fd)
+        current_lock = os.stat("lock", dir_fd=fd, follow_symlinks=False)
+        if [current_lock.st_dev, current_lock.st_ino] != [st.st_dev, st.st_ino]:
+            raise OSError("APT 索引锁文件在加锁后被替换")
         with open(plan, encoding="ascii") as source:
             approved_record = json.load(source)
         if approved_record is None:
@@ -1512,14 +1552,6 @@ def main():
             raise OSError("APT 索引根目录身份发生变化")
         if mnt != approved_mnt:
             raise OSError("APT 索引根目录挂载点发生变化")
-        # 持有 APT lists 锁后再检查，防止与正常索引更新并发。
-        lock = os.open("lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK,
-                       0o640, dir_fd=fd)
-        st = os.fstat(lock)
-        if (not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or
-                st.st_uid != 0 or mount_id(lock) != mnt):
-            raise OSError("APT 索引锁异常")
-        fcntl.lockf(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     else:
         approved = approved_skipped = None
 
@@ -1761,6 +1793,7 @@ clean_active_logs() {
             warn "该文件为新增或已替换，已保留 $file"
             continue
         fi
+        # 只读文件系统/挂载或权限异常时，清空失败计入本轮失败；不尝试 remount 或绕过挂载属性。
         if : > "$file"; then
             log "已清空 $file"
         else
@@ -1857,6 +1890,10 @@ legacy_tmpfiles_clean() {
     local -a configs
     [[ -n "$SYSCLEAN_WORK" && -d "$SYSCLEAN_WORK" ]] || return 1
     cat > "$SYSCLEAN_WORK/keep.conf" || return 1
+    [[ -s "$SYSCLEAN_WORK/keep.conf" ]] || {
+        err "临时文件保护规则为空，已跳过 tmpfiles 清理。"
+        return 1
+    }
     configs=("$SYSCLEAN_WORK/keep.conf")
     : > "$SYSCLEAN_WORK/names" || return 1
     for dir in /usr/lib/tmpfiles.d /run/tmpfiles.d /etc/tmpfiles.d; do
@@ -1986,9 +2023,12 @@ deep_cleanup_preview() {
     if (( preview_failed )); then warn "部分预览未完成，已排除对应项目。"; fi
 }
 
+# 以下状态由 system_cleanup 在函数动态作用域内提供给锁包装、预览和执行子函数。
+# 子函数有意读取这些局部变量；重构调用链时应显式传参或同步调整本注释与声明。
 system_cleanup() {
     local mode="$1" scheduled="${2:-0}" preview_only="${3:-0}"
     local days="$SAFE_DAYS" retained_categories="" preview_failed=0 can_scan=1
+    # select_python 及预览/执行子函数通过 Bash 动态作用域共享本次清理的扫描器与状态。
     local SCAN_PYTHON="" require_preview=0 indexes_ready=0
     local -A reviewed_logs=()
     case "$mode" in
@@ -2612,10 +2652,15 @@ valid_script_path() {
 
 # systemd 219 没有统一的 --value 支持。只接受完整的 ActiveState 属性。
 unit_active_state() {
-    local result
+    local result line
     result="$(timeout -k 5 60 systemctl show -p ActiveState "$1")" || return 1
-    [[ "$result" =~ ^ActiveState=([a-z-]+)$ ]] || return 1
-    printf '%s\n' "${BASH_REMATCH[1]}"
+    while IFS= read -r line; do
+        if [[ "$line" =~ ^ActiveState=([a-z-]+)$ ]]; then
+            printf '%s\n' "${BASH_REMATCH[1]}"
+            return 0
+        fi
+    done <<< "$result"
+    return 1
 }
 
 # 新建与删除共用单元锁。只回收本次写入的文件，删除时尽量恢复原启用/运行状态。
@@ -2669,7 +2714,7 @@ finish_unit_transaction() {
 
 # 仅在定时器停用、单元移除且 daemon-reload 成功后调用。先核对两份日志再删除。
 remove_task_logs() {
-    local id="$1" summary="$SCHEDULE_LOG_DIR/$1.log" detail="$SCHEDULE_LOG_DIR/$1.detail.log"
+    local id="$1" summary="$SCHEDULE_LOG_DIR/$1.log" detail="$SCHEDULE_LOG_DIR/$1.detail.log" failed=0
     [[ "$id" =~ ^[0-9]{14}x{0,32}$ ]] || return 1
     if [[ ! -e "$SCHEDULE_LOG_DIR" && ! -L "$SCHEDULE_LOG_DIR" ]]; then
         info "该任务没有执行日志。"
@@ -2682,8 +2727,27 @@ remove_task_logs() {
         info "该任务没有执行日志。"
         return 0
     fi
-    rm -f -- "$summary" "$detail" || return 1
-    info "已删除该任务的执行日志。"
+    if [[ -e "$summary" ]]; then
+        if rm -f -- "$summary" && [[ ! -e "$summary" && ! -L "$summary" ]]; then
+            info "已删除摘要日志。"
+        else
+            warn "摘要日志仍未删除：$summary"
+            failed=1
+        fi
+    fi
+    if [[ -e "$detail" ]]; then
+        if rm -f -- "$detail" && [[ ! -e "$detail" && ! -L "$detail" ]]; then
+            info "已删除详细日志。"
+        else
+            warn "详细日志仍未删除：$detail"
+            failed=1
+        fi
+    fi
+    if (( failed )); then
+        warn "任务本身已删除，但部分执行日志仍有残留。"
+        return 1
+    fi
+    info "已删除该任务的全部执行日志。"
 }
 
 manage_unit() (
@@ -2691,7 +2755,7 @@ manage_unit() (
     local operation="$1" id="$2" mode="${3:-}" schedule_value="${4:-}" profile="${5:-}" persistent="${6:-}"
     local unit_dir="$UNIT_DIR" unit="$SCHEDULE_UNIT_PREFIX-$id" stage script_path timer_schedule ext path state
     local changed=0 done_ok=0 enabling=0 was_enabled=0 was_active=0
-    local analyze_help verify_units=0
+    local analyze_help verify_units=0 epoch now
     [[ "$id" =~ ^[0-9]{14}x{0,32}$ ]] || return 1
     acquire_lock "$SCHEDULE_LOCK_FILE" 10 || return 1
     has_systemd || { err "systemd 未运行，无法修改定时任务。"; return 1; }
@@ -2700,7 +2764,7 @@ manage_unit() (
         if schedule_unit_exists "$id"; then err "编号已被占用，请重新创建。"; return 1; fi
         if ! script_path="$(schedule_script_path)" || ! valid_script_path "$script_path"; then
             err "脚本及上级目录须归 root 所有，其他用户不可写。"
-            info "请使用固定路径，避免空格和括号，例如 /root/sys-clean-4.5-r1.sh。" >&2
+            info "请使用固定路径，避免空格和括号，例如 /root/sys-clean-4.5-r4.sh。" >&2
             return 1
         fi
         [[ "$profile" =~ ^(safe|deep|docker|safe-docker|deep-docker)$ ]] || return 1
@@ -2721,8 +2785,7 @@ manage_unit() (
                 verify_units=1
             fi
             if [[ "$schedule_value" =~ ^[0-9]{4}- ]]; then
-                local epoch now
-                if ! epoch="$(date -d "$schedule_value" +%s)" || ! now="$(date +%s)" || (( epoch <= now )); then
+                if ! epoch="$(date -d "$schedule_value" +%s 2>/dev/null)" || ! now="$(date +%s)" || (( epoch <= now )); then
                     warn "日期无效或指定时间已过，已取消。"
                     return 1
                 fi
@@ -2867,6 +2930,7 @@ ui_schedule() {
     ui_field "执行计划" "$plan"
 }
 
+# SCHEDULE_PROFILE 是菜单间共享的选择结果，故意保持为全局状态。
 schedule_choose_profile() {
     local choice
     ui_title "新建定时任务" "1/3  选择清理类型"
@@ -3576,6 +3640,7 @@ scheduled_preflight_exit_summary() {
     local started="${SYSCLEAN_SCHEDULED_STARTED:-}" now logfile label reason detail_log
     [[ -z "$SYSCLEAN_DETAIL_DRAFT" ]] || rm -f -- "$SYSCLEAN_DETAIL_DRAFT" || :
     (( SYSCLEAN_SCHEDULED_SUMMARY_WRITTEN == 0 )) || return 0
+    # 早期失败时若日志目录不可用，保持静默退出，避免退出处理再次制造错误或递归失败。
     ensure_schedule_log_dir >/dev/null 2>&1 || return 0
     logfile="${SCHEDULE_LOG_DIR}/${task_id}.log"
     validate_schedule_log_file "$logfile" || return 0
@@ -3717,7 +3782,7 @@ run_scheduled_profile() {
 usage() {
     local field_width=16
     ui_title "$SCRIPT_NAME" "v$SCRIPT_VERSION"
-    ui_note "用法  bash sys-clean-4.5-r1.sh [选项]"
+    ui_note "用法  bash sys-clean-4.5-r4.sh [选项]"
     printf '\n'
     ui_section "查看信息" "无需 root 权限"
     ui_field "--check" "检查发行版、架构和本机命令"
