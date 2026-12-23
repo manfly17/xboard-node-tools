@@ -10,7 +10,9 @@
 # 全新安装 Docker 需要 systemd。CentOS 采用 YUM 3 或 DNF 4 原生事务。
 #
 # 安装时只允许新增软件包，不做系统升级，不替换现有 Docker，不修复历史异常。
-# 使用临时软件源和安装锁，不覆盖系统源，不关闭签名检查、防火墙或 SELinux。
+# 普通备用源仅临时使用；确认 Debian 11 Security 官方归档迁移时直接修复系统源，不创建备份文件。
+# Docker CE 安装成功后持久化其官方仓库与已验证密钥；不覆盖用户已有配置。
+# 不关闭签名检查、防火墙或 SELinux。
 # 不删除容器、镜像或卷。新装 Docker 会启用开机启动，已有服务只在需要时启动。
 # 退出码  0 必需项通过  /  1 执行失败  /  2 仅检查时有必需项未通过
 
@@ -1130,6 +1132,142 @@ GUARD
     )
 }
 
+# Debian 11 Security 已永久迁入官方归档。仅在自动识别到该迁移时，
+# 将脚本已验证的临时源修复持久化；先备份，失败则回滚。
+persist_debian11_archive_sources() {
+    local result count
+    [[ "$OS_ID" == debian && "$OS_MAJOR" == 11 ]] || return 0
+    result="$(
+        python3 -Es - "$APT_TEMP_DIR" <<'PYAPTARCHIVE'
+import os
+import stat
+import tempfile
+
+temp_root = os.path.abspath(os.sys.argv[1])
+apt_root = "/etc/apt"
+parts = os.path.join(apt_root, "sources.list.d")
+
+def safe_dir(path):
+    st = os.lstat(path)
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid != 0 or (st.st_mode & 0o022):
+        raise RuntimeError("unsafe directory: " + path)
+
+safe_dir(apt_root)
+if os.path.isdir(parts):
+    safe_dir(parts)
+
+pairs = []
+paths = [os.path.join(apt_root, "sources.list")]
+if os.path.isdir(parts):
+    for name in sorted(os.listdir(parts)):
+        if name.endswith((".list", ".sources")):
+            paths.append(os.path.join(parts, name))
+
+for original in paths:
+    if not os.path.lexists(original) or os.path.islink(original) or not os.path.isfile(original):
+        continue
+    relative = os.path.relpath(original, apt_root)
+    staged = os.path.join(temp_root, relative)
+    if os.path.islink(staged) or not os.path.isfile(staged):
+        continue
+    old_st = os.stat(original, follow_symlinks=False)
+    if old_st.st_uid != 0 or (old_st.st_mode & 0o022):
+        raise RuntimeError("unsafe source file: " + original)
+    with open(original, "rb") as f:
+        old = f.read()
+    with open(staged, "rb") as f:
+        new = f.read()
+    if old == new:
+        continue
+    if b"archive.debian.org/debian-security" not in new:
+        continue
+    if not (b"deb.debian.org/debian-security" in old or
+            b"security.debian.org/debian-security" in old):
+        continue
+    pairs.append((original, old, new, old_st))
+
+if not pairs:
+    print("0")
+    raise SystemExit(0)
+
+# 原内容只保留在当前进程内，供写入失败时回滚；不创建磁盘备份。
+staged_files = []
+applied = []
+try:
+    for original, old, new, old_st in pairs:
+        fd, stage = tempfile.mkstemp(prefix=".install-deps-apt-", dir=os.path.dirname(original))
+        try:
+            with os.fdopen(fd, "wb") as f:
+                f.write(new)
+                f.flush()
+                os.fsync(f.fileno())
+            os.chmod(stage, stat.S_IMODE(old_st.st_mode))
+            os.chown(stage, old_st.st_uid, old_st.st_gid)
+        except Exception:
+            try:
+                os.unlink(stage)
+            except OSError:
+                pass
+            raise
+        staged_files.append((original, stage, old, old_st))
+
+    for original, stage, old, old_st in staged_files:
+        os.replace(stage, original)
+        applied.append((original, old, old_st))
+
+    for directory in {os.path.dirname(item[0]) for item in staged_files}:
+        fd = os.open(directory, os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+except Exception:
+    rollback_error = None
+    for original, old, old_st in reversed(applied):
+        restore = None
+        try:
+            fd, restore = tempfile.mkstemp(prefix=".install-deps-rollback-", dir=os.path.dirname(original))
+            with os.fdopen(fd, "wb") as f:
+                f.write(old)
+                f.flush()
+                os.fsync(f.fileno())
+            os.chmod(restore, stat.S_IMODE(old_st.st_mode))
+            os.chown(restore, old_st.st_uid, old_st.st_gid)
+            os.replace(restore, original)
+        except Exception as exc:
+            rollback_error = str(exc)
+            if restore:
+                try:
+                    os.unlink(restore)
+                except OSError:
+                    pass
+    for original, stage, old, old_st in staged_files:
+        try:
+            if os.path.exists(stage):
+                os.unlink(stage)
+        except OSError:
+            pass
+    raise RuntimeError("source persistence failed; in-memory rollback=" +
+                       ("failed: " + rollback_error if rollback_error else "completed"))
+
+print(str(len(pairs)))
+PYAPTARCHIVE
+    )" || {
+        warn "Bullseye Security 归档源已用于本次安装，但系统源持久修复失败。"
+        return 1
+    }
+    read -r count <<< "$result"
+    [[ "$count" =~ ^[0-9]+$ ]] || {
+        warn "无法确认 Debian 11 软件源持久修复结果。"
+        return 1
+    }
+    if (( count > 0 )); then
+        SOURCE_MODE="Debian 官方归档（404 自动回退，系统源已修复）"
+        warn "已将 Bullseye Security 官方归档地址写回系统软件源；未创建备份文件。"
+    fi
+    return 0
+}
+
 # 仅在软件包下载阶段确认 HTTP 404 时恢复；不处理签名、TLS、DNS 或事务错误。
 apt_recover_404() {
     local output="$1" changed=0
@@ -1163,6 +1301,7 @@ import sys
 
 root, os_id, os_major = sys.argv[1:4]
 changed = 0
+archive_changed = 0
 
 def rewrite_uri(uri):
     clean = uri.rstrip("/")
@@ -1206,7 +1345,7 @@ def add_validity_option(options):
     return "[" + body + "] "
 
 def rewrite_list(path):
-    global changed
+    global changed, archive_changed
     try:
         with open(path, "r", encoding="utf-8") as f:
             lines = f.readlines()
@@ -1214,10 +1353,13 @@ def rewrite_list(path):
         return
     out = []
     local_changed = 0
+    local_archived = 0
     for line in lines:
+        ending = "\r\n" if line.endswith("\r\n") else ("\n" if line.endswith("\n") else "")
+        body = line[:-len(ending)] if ending else line
         m = re.match(
             r"^(\s*deb(?:-src)?\s+)(\[[^]]*\]\s+)?(\S+)(\s+)(\S+)(.*)$",
-            line
+            body
         )
         if not m:
             out.append(line)
@@ -1226,21 +1368,24 @@ def rewrite_list(path):
         if new_uri == m.group(3):
             out.append(line)
             continue
+        if archived:
+            local_archived += 1
         options = (m.group(2) or "").strip()
         if archived:
             options = add_validity_option(options)
         elif options:
             options += " "
-        line = m.group(1) + options + new_uri + m.group(4) + m.group(5) + m.group(6)
+        line = m.group(1) + options + new_uri + m.group(4) + m.group(5) + m.group(6) + ending
         out.append(line)
         local_changed += 1
     if local_changed:
         with open(path, "w", encoding="utf-8") as f:
             f.writelines(out)
         changed += local_changed
+        archive_changed += local_archived
 
 def rewrite_sources(path):
-    global changed
+    global changed, archive_changed
     try:
         with open(path, "r", encoding="utf-8") as f:
             content = f.read()
@@ -1248,6 +1393,7 @@ def rewrite_sources(path):
         return
     stanzas = re.split(r"(\n[ \t]*\n)", content)
     local_changed = 0
+    local_archived = 0
     for i in range(0, len(stanzas), 2):
         stanza = stanzas[i]
         lines = stanza.splitlines()
@@ -1266,6 +1412,8 @@ def rewrite_sources(path):
                     if new_uri != uri:
                         stanza_changed = True
                         archived = archived or is_archived
+                        if is_archived:
+                            local_archived += 1
                 line = m.group(1) + " ".join(new_uris)
             sm = re.match(r"^\s*Suites\s*:\s*(.*)$", line, re.I)
             if sm:
@@ -1286,6 +1434,7 @@ def rewrite_sources(path):
         with open(path, "w", encoding="utf-8") as f:
             f.write("".join(stanzas))
         changed += local_changed
+        archive_changed += local_archived
 
 for name in ["sources.list"]:
     path = os.path.join(root, name)
@@ -1302,11 +1451,16 @@ if os.path.isdir(parts) and not os.path.islink(parts):
         elif name.endswith(".sources"):
             rewrite_sources(path)
 
-print(changed)
+print("%d %d" % (changed, archive_changed))
 PYAPT404
     )" || die "无法处理 APT 官方备用源配置。"
 
-    if [[ "$changed" =~ ^[1-9][0-9]*$ ]]; then
+    local archive_changed
+    read -r changed archive_changed <<< "$changed"
+    [[ "$changed" =~ ^[0-9]+$ && "$archive_changed" =~ ^[0-9]+$ ]] ||
+        die "无法确认 APT 备用源变更结果。"
+
+    if (( changed > 0 )); then
         # APT 使用独立临时 lists/cache；切换 URI 后清除旧索引，避免旧主机索引继续参与候选选择。
         find "$APT_TEMP_DIR/lists" -mindepth 1 -maxdepth 1 \
             ! -name partial -exec rm -rf -- {} + ||
@@ -1323,7 +1477,12 @@ PYAPT404
                 SOURCE_MODE="Ubuntu 官方备用入口（404 自动回退）"
                 ;;
         esac
-        warn "检测到软件包下载 404，已在临时 APT 配置中切换官方备用地址；系统原软件源未修改。"
+        if [[ "$OS_ID:$OS_MAJOR" == debian:11 ]] &&
+            (( archive_changed > 0 )) && (( !ARCHIVE )); then
+            persist_debian11_archive_sources || :
+        else
+            warn "检测到软件包下载 404，已在临时 APT 配置中切换官方备用地址；系统原软件源未修改。"
+        fi
     else
         info "当前软件源没有可安全替换的官方备用地址，正在刷新原仓库元数据后重试。"
     fi
@@ -2409,6 +2568,154 @@ configure_docker_repo() {
     fi
 }
 
+# 以不覆盖现有文件的方式持久化已验证的仓库文件。
+persist_root_file() {
+    local source="$1" destination="$2" mode="${3:-0644}"
+    local directory="${destination%/*}" temporary
+    [[ -f "$source" && ! -L "$source" && -s "$source" ]] ||
+        die "持久化源文件无效：$source"
+    [[ ! -L "$directory" ]] ||
+        die "仓库配置目录是符号链接：$directory"
+    if [[ ! -d "$directory" ]]; then
+        mkdir -p -- "$directory" ||
+            die "无法创建仓库配置目录：$directory"
+        chown root:root "$directory" ||
+            die "无法设置仓库配置目录所有者：$directory"
+        chmod 0755 "$directory" ||
+            die "无法设置仓库配置目录权限：$directory"
+    fi
+    validate_root_dir "$directory"
+
+    if [[ -e "$destination" || -L "$destination" ]]; then
+        validate_root_file "$destination"
+        cmp -s -- "$source" "$destination" ||
+            die "持久化目标已存在且内容不同，拒绝覆盖：$destination"
+        return 0
+    fi
+
+    temporary="$(mktemp "$directory/.${destination##*/}.XXXXXXXX")" ||
+        die "无法创建仓库配置临时文件：$destination"
+    cp -- "$source" "$temporary" ||
+        { rm -f -- "$temporary"; die "无法复制仓库配置：$destination"; }
+    chown root:root "$temporary" ||
+        { rm -f -- "$temporary"; die "无法设置仓库文件所有者：$destination"; }
+    chmod "$mode" "$temporary" ||
+        { rm -f -- "$temporary"; die "无法设置仓库文件权限：$destination"; }
+    if ! ln -- "$temporary" "$destination"; then
+        rm -f -- "$temporary"
+        if [[ -f "$destination" && ! -L "$destination" ]] &&
+            cmp -s -- "$source" "$destination"; then
+            return 0
+        fi
+        die "无法安全创建持久化仓库文件：$destination"
+    fi
+    rm -f -- "$temporary"
+    validate_root_file "$destination"
+}
+
+persist_apt_docker_repo() {
+    local base key_source key_destination source_destination signed_by
+    local source_file
+    source_file="$APT_TEMP_DIR/sources.list.d/install-deps-docker.list"
+    [[ -s "$source_file" && -f "$source_file" && ! -L "$source_file" ]] || return 0
+
+    base="https://download.docker.com/linux/$OS_ID"
+    # 用户已有 Docker 官方源时保留其原配置，避免重复仓库条目。
+    if grep -RqsE '^[[:space:]]*(deb[[:space:]]|URIs[[:space:]]*:).*download\.docker\.com/linux/' \
+        /etc/apt/sources.list /etc/apt/sources.list.d 2>/dev/null; then
+        info "检测到系统已有 Docker 官方 APT 源，保留原配置。"
+        return 0
+    fi
+
+    if [[ -s "$APT_TEMP_DIR/keyrings/docker.gpg" ]]; then
+        key_source="$APT_TEMP_DIR/keyrings/docker.gpg"
+        key_destination="/etc/apt/keyrings/install-deps-docker-ce.gpg"
+        signed_by="$key_destination"
+    elif [[ -s "$APT_TEMP_DIR/keyrings/docker.asc" ]]; then
+        key_source="$APT_TEMP_DIR/keyrings/docker.asc"
+        key_destination="/etc/apt/keyrings/install-deps-docker-ce.asc"
+        signed_by="$key_destination,$DOCKER_APT_FPR"
+    else
+        die "未找到已验证的 Docker APT 公钥，不能持久化仓库。"
+    fi
+
+    source_destination="/etc/apt/sources.list.d/install-deps-docker-ce.list"
+    printf 'deb [arch=%s signed-by=%s] %s %s stable\n' \
+        "$ARCH" "$signed_by" "$base" "$OS_CODENAME" \
+        > "$WORK_DIR/docker-persist.list" ||
+        die "无法生成 Docker 持久化 APT 源配置。"
+
+    # 先检查两个目标，避免只写入一半配置。
+    if [[ -e "$key_destination" || -L "$key_destination" ]]; then
+        validate_root_file "$key_destination"
+        cmp -s -- "$key_source" "$key_destination" ||
+            die "Docker APT 密钥目标已存在且内容不同，拒绝覆盖。"
+    fi
+    if [[ -e "$source_destination" || -L "$source_destination" ]]; then
+        validate_root_file "$source_destination"
+        cmp -s -- "$WORK_DIR/docker-persist.list" "$source_destination" ||
+            die "Docker APT 源目标已存在且内容不同，拒绝覆盖。"
+    fi
+
+    persist_root_file "$key_source" "$key_destination" 0644
+    persist_root_file "$WORK_DIR/docker-persist.list" "$source_destination" 0644
+    ok "Docker CE 官方 APT 仓库和已验证公钥已持久化。"
+}
+
+persist_rpm_docker_repo() {
+    local key_source="$WORK_DIR/docker-rpm.asc"
+    local key_destination="/etc/pki/rpm-gpg/RPM-GPG-KEY-install-deps-docker-ce"
+    local source_destination="/etc/yum.repos.d/install-deps-docker-ce.repo"
+
+    [[ -s "$key_source" && -s "$RPM_REPO_DIR/install-deps-docker.repo" ]] || return 0
+    if grep -RqsF "$DOCKER_RPM_BASE/" /etc/yum.repos.d 2>/dev/null; then
+        info "检测到系统已有 Docker 官方 RPM 源，保留原配置。"
+        return 0
+    fi
+
+    cat > "$WORK_DIR/docker-persist.repo" <<EOF
+[deps-docker-ce-stable]
+name=Docker CE Stable - $ARCH
+baseurl=$DOCKER_RPM_BASE/$OS_MAJOR/$ARCH/stable
+enabled=1
+gpgcheck=1
+gpgkey=file://$key_destination
+sslverify=1
+skip_if_unavailable=0
+metadata_expire=3600
+EOF
+    chmod 0600 "$WORK_DIR/docker-persist.repo"
+
+    if [[ -e "$key_destination" || -L "$key_destination" ]]; then
+        validate_root_file "$key_destination"
+        cmp -s -- "$key_source" "$key_destination" ||
+            die "Docker RPM 密钥目标已存在且内容不同，拒绝覆盖。"
+    fi
+    if [[ -e "$source_destination" || -L "$source_destination" ]]; then
+        validate_root_file "$source_destination"
+        cmp -s -- "$WORK_DIR/docker-persist.repo" "$source_destination" ||
+            die "Docker RPM 源目标已存在且内容不同，拒绝覆盖。"
+    fi
+
+    persist_root_file "$key_source" "$key_destination" 0644
+    persist_root_file "$WORK_DIR/docker-persist.repo" "$source_destination" 0644
+    if command_exists restorecon; then
+        restorecon -F "$key_destination" "$source_destination" >/dev/null 2>&1 ||
+            warn "Docker 仓库文件已写入，但 SELinux 文件上下文未能自动刷新。"
+    fi
+    ok "Docker CE 官方 RPM 仓库和已验证公钥已持久化。"
+}
+
+persist_docker_repo() {
+    (( !CHECK_ONLY )) || return 0
+    [[ "$DOCKER_SOURCE" == ce ]] || return 0
+    if [[ "$OS_FAMILY" == deb ]]; then
+        persist_apt_docker_repo
+    else
+        persist_rpm_docker_repo
+    fi
+}
+
 # ── Docker 候选来源与版本 ──────────────────────────────────
 
 candidate_origin_ok() {
@@ -2726,6 +3033,7 @@ install_docker_engine() {
     queue_engine
     (( ${#DOCKER_PACKAGES[@]} > 0 )) || die "没有可验证的 Docker 安装计划。"
     install_packages "${DOCKER_PACKAGES[@]}"
+    persist_docker_repo
     hash -r
     check_existing_docker
     (( DOCKER_AVAILABLE )) || die "安装后找不到可用的 Docker 客户端。"
@@ -2858,6 +3166,7 @@ install_compose() {
         *) die "无法确认 Docker 来源，请按原安装渠道补装 Compose 2 或更高版本。" ;;
     esac
     install_packages "${DOCKER_PACKAGES[@]}"
+    persist_docker_repo
     probe_compose
     [[ "$COMPOSE_STATE" == ready ]] || die "安装后仍无法调用 docker compose，请检查插件路径。"
     installed "Docker Compose $COMPOSE_VERSION"
@@ -2951,6 +3260,7 @@ try_buildx() {
             queue_dist docker-buildx || die "发行版仓库未提供 Buildx。"
         fi
         install_packages "${DOCKER_PACKAGES[@]}"
+        persist_docker_repo
         if [[ "$DOCKER_SOURCE" == ce ]]; then SOURCE_MODE="$SOURCE_MODE + Docker CE"; fi
         printf '%s\n%s\n%s\n' "$INSTALL_COUNT" "$SOURCE_MODE" "$RPM_AUDIT_COUNT" > "$WORK_DIR/buildx-result"
     ) > "$WORK_DIR/buildx-output" 2>&1
@@ -3199,6 +3509,10 @@ main() {
     check_engine
     ui_step 4 "Docker 插件"
     check_plugins
+    if (( !CHECK_ONLY )); then
+        detect_docker_source
+        persist_docker_repo
+    fi
     final_check
     show_result
 }
