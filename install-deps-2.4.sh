@@ -1020,35 +1020,47 @@ prepare_apt() {
 }
 
 apt_update() {
-    local output
-    local rc=0
+    local output rc attempt saved
     prepare_apt
     (( !APT_UPDATED )) || return 0
-    output="$(mktemp "$WORK_DIR/apt-update.XXXXXXXX")" ||
-        die "无法创建 APT 输出文件。"
-    info "正在刷新软件包索引…"
-    apt_get \
-        -o APT::Update::Error-Mode=any \
-        update > "$output" 2>&1 || rc=$?
-    cat "$output" >> "$LOG_FILE"
-    if (( VERBOSE )); then
-        cat "$output"
-    fi
-    if (( rc != 0 )) ||
-        grep -Eq \
-            '^(Err:|E:|W: (Failed to fetch|Some index files failed))' \
-            "$output"; then
-        if (( !VERBOSE )); then
-            show_error_log "$output"
+
+    for attempt in 1 2; do
+        output="$(mktemp "$WORK_DIR/apt-update.XXXXXXXX")" ||
+            die "无法创建 APT 输出文件。"
+        info "正在刷新软件包索引…"
+        rc=0
+        apt_get \
+            -o APT::Update::Error-Mode=any \
+            update > "$output" 2>&1 || rc=$?
+        cat "$output" >> "$LOG_FILE"
+        if (( VERBOSE )); then cat "$output"; fi
+
+        if (( rc == 0 )) &&
+            ! grep -Eq '^(Err:|E:|W: (Failed to fetch|Some index files failed))' "$output"; then
+            rm -f -- "$output"
+            APT_UPDATED=1
+            ok "软件包索引已更新。"
+            return 0
         fi
+
+        if (( attempt == 1 )) &&
+            grep -Eiq '404 Not Found|Failed to fetch .*404' "$output"; then
+            saved="$WORK_DIR/apt-update.last"
+            cp -- "$output" "$saved" ||
+                die "无法保存 APT 索引 404 诊断信息。"
+            rm -f -- "$output"
+            warn "APT 索引更新遇到 HTTP 404，正在尝试官方备用源或重新刷新元数据。"
+            apt_recover_404 "$saved"
+            continue
+        fi
+
+        if (( !VERBOSE )); then show_error_log "$output"; fi
+        rm -f -- "$output"
         if (( !ARCHIVE )); then
-            warn "若当前版本已迁入官方归档，可用 --archive 重试。"
+            warn "若当前发行版已迁入官方归档，可用 --archive 重试。"
         fi
         die "软件包索引更新失败，请检查网络、软件源及签名。"
-    fi
-    rm -f -- "$output"
-    APT_UPDATED=1
-    ok "软件包索引已更新。"
+    done
 }
 
 # ── APT 安装计划与执行前核对 ──────────────────────────────────
@@ -1118,63 +1130,291 @@ GUARD
     )
 }
 
+# 仅在软件包下载阶段确认 HTTP 404 时恢复；不处理签名、TLS、DNS 或事务错误。
+apt_recover_404() {
+    local output="$1" changed=0
+    APT_UPDATED=0
+
+    local official_404=0
+    case "$OS_ID" in
+        debian)
+            grep -Eiq 'https?://(deb\.debian\.org|security\.debian\.org)/' "$output" &&
+                official_404=1
+            ;;
+        ubuntu)
+            grep -Eiq 'https?://([a-z0-9.-]+\.)?ubuntu\.com/' "$output" &&
+                official_404=1
+            ;;
+    esac
+    if (( !official_404 )); then
+        info "404 来自非识别的官方仓库地址，不自动改写第三方源；仅刷新当前索引。"
+        return 0
+    fi
+    if ! command_exists python3; then
+        info "当前系统尚无 Python 3，无法自动改写临时软件源；将只刷新原仓库元数据。"
+        return 0
+    fi
+
+    changed="$(
+        python3 -Es - "$APT_TEMP_DIR" "$OS_ID" "$OS_MAJOR" <<'PYAPT404'
+import os
+import re
+import sys
+
+root, os_id, os_major = sys.argv[1:4]
+changed = 0
+
+def rewrite_uri(uri):
+    clean = uri.rstrip("/")
+    if os_id == "debian":
+        # Bullseye Security 已归档，必须使用 archive.debian.org。
+        if os_major == "11" and clean in (
+            "http://deb.debian.org/debian-security",
+            "https://deb.debian.org/debian-security",
+            "http://security.debian.org/debian-security",
+            "https://security.debian.org/debian-security",
+        ):
+            return "https://archive.debian.org/debian-security", True
+        # Debian 官方 CloudFront 镜像，保持相同 suite / component。
+        mapping = {
+            "http://deb.debian.org/debian": "https://cloudfront.debian.net/debian",
+            "https://deb.debian.org/debian": "https://cloudfront.debian.net/debian",
+            "http://deb.debian.org/debian-security": "https://cloudfront.debian.net/debian-security",
+            "https://deb.debian.org/debian-security": "https://cloudfront.debian.net/debian-security",
+            "http://security.debian.org/debian-security": "https://cloudfront.debian.net/debian-security",
+            "https://security.debian.org/debian-security": "https://cloudfront.debian.net/debian-security",
+        }
+        return mapping.get(clean, uri), False
+    if os_id == "ubuntu":
+        # Ubuntu 官方说明 security.ubuntu.com 与 archive.ubuntu.com 指向同一组服务器；
+        # 统一到 HTTPS 的官方 archive 入口，保留原 suite 和组件。
+        if clean in (
+            "http://security.ubuntu.com/ubuntu",
+            "https://security.ubuntu.com/ubuntu",
+        ) or re.match(r"^https?://[a-z]{2}\.archive\.ubuntu\.com/ubuntu$", clean):
+            return "https://archive.ubuntu.com/ubuntu", False
+        if clean == "http://archive.ubuntu.com/ubuntu":
+            return "https://archive.ubuntu.com/ubuntu", False
+    return uri, False
+
+def add_validity_option(options):
+    if not options:
+        return "[check-valid-until=no] "
+    body = options[1:-1].strip()
+    if not re.search(r"(^|\s)check-valid-until\s*=", body, re.I):
+        body = (body + " check-valid-until=no").strip()
+    return "[" + body + "] "
+
+def rewrite_list(path):
+    global changed
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            lines = f.readlines()
+    except (OSError, UnicodeError):
+        return
+    out = []
+    local_changed = 0
+    for line in lines:
+        m = re.match(
+            r"^(\s*deb(?:-src)?\s+)(\[[^]]*\]\s+)?(\S+)(\s+)(\S+)(.*)$",
+            line
+        )
+        if not m:
+            out.append(line)
+            continue
+        new_uri, archived = rewrite_uri(m.group(3))
+        if new_uri == m.group(3):
+            out.append(line)
+            continue
+        options = (m.group(2) or "").strip()
+        if archived:
+            options = add_validity_option(options)
+        elif options:
+            options += " "
+        line = m.group(1) + options + new_uri + m.group(4) + m.group(5) + m.group(6)
+        out.append(line)
+        local_changed += 1
+    if local_changed:
+        with open(path, "w", encoding="utf-8") as f:
+            f.writelines(out)
+        changed += local_changed
+
+def rewrite_sources(path):
+    global changed
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            content = f.read()
+    except (OSError, UnicodeError):
+        return
+    stanzas = re.split(r"(\n[ \t]*\n)", content)
+    local_changed = 0
+    for i in range(0, len(stanzas), 2):
+        stanza = stanzas[i]
+        lines = stanza.splitlines()
+        new_lines = []
+        suites = []
+        stanza_changed = False
+        archived = False
+        for line in lines:
+            m = re.match(r"^(\s*URIs\s*:\s*)(.*)$", line, re.I)
+            if m:
+                uris = m.group(2).split()
+                new_uris = []
+                for uri in uris:
+                    new_uri, is_archived = rewrite_uri(uri)
+                    new_uris.append(new_uri)
+                    if new_uri != uri:
+                        stanza_changed = True
+                        archived = archived or is_archived
+                line = m.group(1) + " ".join(new_uris)
+            sm = re.match(r"^\s*Suites\s*:\s*(.*)$", line, re.I)
+            if sm:
+                suites = sm.group(1).split()
+            new_lines.append(line)
+        if stanza_changed and archived and suites == ["bullseye-security"]:
+            found = False
+            for j, line in enumerate(new_lines):
+                if re.match(r"^\s*Check-Valid-Until\s*:", line, re.I):
+                    new_lines[j] = "Check-Valid-Until: no"
+                    found = True
+            if not found:
+                new_lines.append("Check-Valid-Until: no")
+        if stanza_changed:
+            stanzas[i] = "\n".join(new_lines)
+            local_changed += 1
+    if local_changed:
+        with open(path, "w", encoding="utf-8") as f:
+            f.write("".join(stanzas))
+        changed += local_changed
+
+for name in ["sources.list"]:
+    path = os.path.join(root, name)
+    if os.path.isfile(path) and not os.path.islink(path):
+        rewrite_list(path)
+parts = os.path.join(root, "sources.list.d")
+if os.path.isdir(parts) and not os.path.islink(parts):
+    for name in os.listdir(parts):
+        path = os.path.join(parts, name)
+        if os.path.islink(path) or not os.path.isfile(path):
+            continue
+        if name.endswith(".list"):
+            rewrite_list(path)
+        elif name.endswith(".sources"):
+            rewrite_sources(path)
+
+print(changed)
+PYAPT404
+    )" || die "无法处理 APT 官方备用源配置。"
+
+    if [[ "$changed" =~ ^[1-9][0-9]*$ ]]; then
+        # APT 使用独立临时 lists/cache；切换 URI 后清除旧索引，避免旧主机索引继续参与候选选择。
+        find "$APT_TEMP_DIR/lists" -mindepth 1 -maxdepth 1 \
+            ! -name partial -exec rm -rf -- {} + ||
+            die "无法清理切换源前的临时 APT 索引。"
+        rm -f -- "$APT_TEMP_DIR/pkgcache.bin" "$APT_TEMP_DIR/srcpkgcache.bin"
+        case "$OS_ID:$OS_MAJOR" in
+            debian:11)
+                SOURCE_MODE="Debian 官方归档（404 自动回退）"
+                ;;
+            debian:*)
+                SOURCE_MODE="Debian 官方备用镜像（404 自动回退）"
+                ;;
+            ubuntu:*)
+                SOURCE_MODE="Ubuntu 官方备用入口（404 自动回退）"
+                ;;
+        esac
+        warn "检测到软件包下载 404，已在临时 APT 配置中切换官方备用地址；系统原软件源未修改。"
+    else
+        info "当前软件源没有可安全替换的官方备用地址，正在刷新原仓库元数据后重试。"
+    fi
+    return 0
+}
+
 apt_install_safe() {
     local packages=("$@")
-    local simulation count package
+    local simulation count package output rc attempt
     local -a APT_GUARD_OPTIONS=()
     (( $# > 0 )) || return 0
     (( !CHECK_ONLY )) ||
         die "仅检查模式禁止安装软件包。"
-    apt_update
-    info "正在核对安装计划…"
-    if ! simulation="$(
-        apt_get \
-            -s \
-            --no-upgrade \
-            --no-install-recommends \
-            --no-remove \
-            install "${packages[@]}" 2>&1
-    )"; then
+
+    for attempt in 1 2; do
+        apt_update
+        info "正在核对安装计划…"
+        if ! simulation="$(
+            apt_get \
+                -s \
+                --no-upgrade \
+                --no-install-recommends \
+                --no-remove \
+                install "${packages[@]}" 2>&1
+        )"; then
+            printf '%s\n' "$simulation" >> "$LOG_FILE"
+            printf '%s\n' "$simulation" | tail -n 20 >&2
+            die "APT 无法生成安全的安装计划。"
+        fi
         printf '%s\n' "$simulation" >> "$LOG_FILE"
-        printf '%s\n' "$simulation" |
-            tail -n 20 >&2
-        die "APT 无法生成安全的安装计划。"
-    fi
-    printf '%s\n' "$simulation" >> "$LOG_FILE"
-    if (( VERBOSE )); then
-        printf '%s\n' "$simulation"
-    fi
-    if grep -Eq '^(Remv|Purg) ' <<< "$simulation"; then
-        grep -E '^(Remv|Purg) ' <<< "$simulation" >&2
-        die "安装计划需要删除已有软件包，已取消安装。"
-    fi
-    if grep -Eq '^Inst [^ ]+ \[[^]]+\]' <<< "$simulation"; then
-        grep -E '^Inst [^ ]+ \[[^]]+\]' <<< "$simulation" >&2
-        die "安装计划需要升级、降级或替换已有软件包，已取消安装。"
-    fi
-    count="$(
-        awk '$1=="Inst" {n++} END {print n+0}' <<< "$simulation"
-    )"
-    (( count > 0 )) ||
-        die "没有可验证的新增安装计划。"
-    info "计划新增 $count 个软件包，保留现有版本。"
-    if [[ -z "$APT_GUARD_DIR" ]]; then
-        APT_GUARD_DIR="$(
-            mktemp -d "$WORK_DIR/plan.XXXXXXXX"
-        )" || die "无法创建 APT 事务检查目录。"
-    fi
-    prepare_apt_guard "$simulation" "$APT_GUARD_DIR" ||
-        die "无法生成 APT 事务保护规则。"
-    info "正在下载并安装软件包…"
-    IN_TRANSACTION=1
-    run_logged "APT 安装事务" \
+        if (( VERBOSE )); then printf '%s\n' "$simulation"; fi
+        if grep -Eq '^(Remv|Purg) ' <<< "$simulation"; then
+            grep -E '^(Remv|Purg) ' <<< "$simulation" >&2
+            die "安装计划需要删除已有软件包，已取消安装。"
+        fi
+        if grep -Eq '^Inst [^ ]+ \[[^]]+\]' <<< "$simulation"; then
+            grep -E '^Inst [^ ]+ \[[^]]+\]' <<< "$simulation" >&2
+            die "安装计划需要升级、降级或替换已有软件包，已取消安装。"
+        fi
+        count="$(awk '$1=="Inst" {n++} END {print n+0}' <<< "$simulation")"
+        (( count > 0 )) || die "没有可验证的新增安装计划。"
+
+        info "计划新增 $count 个软件包，保留现有版本。"
+        if [[ -z "$APT_GUARD_DIR" ]]; then
+            APT_GUARD_DIR="$(mktemp -d "$WORK_DIR/plan.XXXXXXXX")" ||
+                die "无法创建 APT 事务检查目录。"
+        fi
+        prepare_apt_guard "$simulation" "$APT_GUARD_DIR" ||
+            die "无法生成 APT 事务保护规则。"
+
+        output="$(mktemp "$WORK_DIR/apt-install.XXXXXXXX")" ||
+            die "无法创建 APT 安装输出文件。"
+        info "正在下载并安装软件包…"
+        rc=0
+        IN_TRANSACTION=1
         apt_get \
             "${APT_GUARD_OPTIONS[@]}" \
             --no-upgrade \
             --no-install-recommends \
             --no-remove \
-            install -y "${packages[@]}" </dev/null ||
+            install -y "${packages[@]}" </dev/null > "$output" 2>&1 || rc=$?
+        cat "$output" >> "$LOG_FILE" ||
+            die "无法写入 APT 安装日志。"
+        if (( VERBOSE )); then cat "$output"; fi
+
+        if (( rc == 0 )); then
+            rm -f -- "$output"
+            break
+        fi
+
+        # 仅对 APT 明确报告的归档文件 404 重试；不把签名、TLS、DNS、
+        # 依赖冲突、dpkg 配置失败等错误降级为换源重试。
+        if (( attempt == 1 )) &&
+            grep -Eiq 'Failed to fetch .*404|404 Not Found' "$output" &&
+            grep -Eiq 'Unable to fetch some archives|Failed to fetch' "$output" &&
+            ! grep -Eiq '(^|[[:space:]])dpkg:|Setting up |Unpacking ' "$output"; then
+            IN_TRANSACTION=0
+            cp -- "$output" "$WORK_DIR/apt-install.last" ||
+                die "无法保存 APT 404 诊断信息。"
+            rm -f -- "$output"
+            warn "APT 下载阶段遇到 HTTP 404，启动一次受限的软件源恢复。"
+            apt_recover_404 "$WORK_DIR/apt-install.last"
+            apt_update
+            continue
+        fi
+
+        if (( !VERBOSE )); then show_error_log "$output"; fi
+        rm -f -- "$output"
         die "APT 安装失败，已完成的安装不会自动回滚。"
+    done
+
     for package in "${packages[@]}"; do
         pkg_installed "${package%%=*}" ||
             die "安装后无法验证 ${package%%=*}。"
@@ -1855,10 +2095,24 @@ rpm_helper() {
         "$RPM_PYTHON" -Es "$RPM_HELPER" "$@"
 }
 
+rpm_refresh_metadata_after_404() {
+    if [[ "$PKG_MANAGER" == "YUM" ]]; then
+        yum -q --noplugins \
+            --setopt="cachedir=$RPM_CACHE_DIR" \
+            --setopt="reposdir=$RPM_REPO_DIR" \
+            clean metadata >> "$LOG_FILE" 2>&1
+    else
+        dnf -q --noplugins \
+            --setopt="cachedir=$RPM_CACHE_DIR" \
+            --setopt="reposdir=$RPM_REPO_DIR" \
+            clean metadata >> "$LOG_FILE" 2>&1
+    fi
+}
+
 rpm_install_safe() {
     local packages=("$@")
     local output before after
-    local count package
+    local count package attempt
     local rc=0
     (( $# > 0 )) || return 0
     (( !CHECK_ONLY )) ||
@@ -1870,23 +2124,32 @@ rpm_install_safe() {
         die "无法确认安装前的 RPM 依赖状态。"
     output="$(mktemp "$WORK_DIR/rpm-output.XXXXXXXX")" ||
         die "无法创建 RPM 安装日志。"
-    rm -f -- "$WORK_DIR/rpm-plan" "$WORK_DIR/rpm-plan.commit"
     info "正在核对 $PKG_MANAGER 安装计划并安装缺失的软件包…"
-    rpm_helper install "${packages[@]}" \
-        > "$output" 2>&1 || rc=$?
-    cat "$output" >> "$LOG_FILE"
-    if (( VERBOSE )); then
-        cat "$output"
-    fi
-    if (( rc != 0 )); then
-        if (( !VERBOSE )); then
-            show_error_log "$output"
+    for attempt in 1 2; do
+        rc=0
+        rm -f -- "$WORK_DIR/rpm-plan" "$WORK_DIR/rpm-plan.commit"
+        rpm_helper install "${packages[@]}" > "$output" 2>&1 || rc=$?
+        cat "$output" >> "$LOG_FILE"
+        if (( VERBOSE )); then cat "$output"; fi
+        if (( rc == 0 )); then break; fi
+
+        # RPM helper 在下载完成并通过签名校验后才创建 commit 标记。
+        # 只有尚未进入 RPM 写事务、且明确是 HTTP 404 时才刷新元数据重试。
+        if (( attempt == 1 )) &&
+            [[ ! -e "$WORK_DIR/rpm-plan.commit" ]] &&
+            grep -Eiq 'HTTP Error 404|Status code: 404|Curl error \(22\).*404|404 Not Found' "$output"; then
+            warn "$PKG_MANAGER 下载阶段遇到 HTTP 404，正在清理临时仓库元数据并重试；若仓库使用 mirrorlist/metalink，将重新选择镜像。"
+            rpm_refresh_metadata_after_404 ||
+                die "$PKG_MANAGER 元数据刷新失败，已停止重试。"
+            continue
         fi
+
+        if (( !VERBOSE )); then show_error_log "$output"; fi
         if grep -Fq 'No suitable package candidate:' "$output"; then
             die "$OS_PRETTY / $ARCH 对应的软件源缺少所需软件包。"
         fi
         die "$PKG_MANAGER 安装失败或事务未通过安全检查。"
-    fi
+    done
     [[ -s "$WORK_DIR/rpm-plan" ]] ||
         die "未获得可验证的 RPM 安装计划。"
     count="$(
@@ -2174,7 +2437,9 @@ candidate_origin_ok() {
             sub(/:(80|443)$/, "", host)
             if (host !~ /^[a-z0-9.-]+$/)
                 return 0
-            if (os=="debian" && host !~ /(^|\.)debian\.org$/)
+            if (os=="debian" &&
+                host !~ /(^|\.)debian\.org$/ &&
+                host!="cloudfront.debian.net")
                 return 0
             if (os=="ubuntu" && host !~ /(^|\.)ubuntu\.com$/)
                 return 0
