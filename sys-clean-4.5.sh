@@ -28,7 +28,7 @@ if (( BASH_VERSINFO[0] < 4 )); then
 fi
 
 set -Eeuo pipefail
-readonly SCRIPT_VERSION="4.5-r1"
+readonly SCRIPT_VERSION="4.5-r2"
 readonly SCRIPT_NAME="Linux VPS 系统清理工具"
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin:/usr/local/sbin:/usr/local/bin
 export SYSTEMD_PAGER=cat SYSTEMD_COLORS=0
@@ -1363,6 +1363,7 @@ if sys.stderr.encoding.lower() not in ("utf-8", "utf8"):
 action, work = sys.argv[1:]
 if action not in ("preview", "apply"):
     sys.exit(1)
+
 flags = os.O_DIRECTORY | os.O_NOFOLLOW | os.O_RDONLY
 plan = os.path.join(work, "apt.json")
 reserved = ("partial", "auxfiles")
@@ -1372,7 +1373,8 @@ except KeyError:
     apt_uid = 0
 
 def snapshot(st):
-    return [st.st_dev, st.st_ino, st.st_mode, st.st_nlink, st.st_size, st.st_mtime_ns, st.st_ctime_ns]
+    return [st.st_dev, st.st_ino, st.st_mode, st.st_nlink,
+            st.st_size, st.st_mtime_ns, st.st_ctime_ns]
 
 def mount_id(fd):
     with open("/proc/self/fdinfo/%d" % fd, encoding="ascii") as info:
@@ -1400,7 +1402,8 @@ def scan(fd, base, mnt, entries, skipped, depth=0):
                                    (stat.S_ISREG(st.st_mode) and st.st_nlink == 1)):
             skipped.add(rel)
             continue
-        obj = os.open(name, flags if stat.S_ISDIR(st.st_mode) else os.O_PATH | os.O_NOFOLLOW, dir_fd=fd)
+        obj = os.open(name, flags if stat.S_ISDIR(st.st_mode)
+                      else os.O_PATH | os.O_NOFOLLOW, dir_fd=fd)
         try:
             if snapshot(os.fstat(obj)) != snapshot(st):
                 raise OSError("扫描时索引发生变化")
@@ -1416,30 +1419,66 @@ def scan(fd, base, mnt, entries, skipped, depth=0):
         finally:
             os.close(obj)
 
-def remove_checked(root, rel, entries, mnt):
+def has_skipped_ancestor(path, skipped):
+    parent = os.path.dirname(path)
+    while parent:
+        if parent in skipped:
+            return True
+        parent = os.path.dirname(parent)
+    return False
+
+def open_parent(root, rel, approved, mnt):
     parts = rel.split("/")
     fd = os.dup(root)
+    parent = ""
     try:
-        parent = ""
         for part in parts[:-1]:
             parent = os.path.join(parent, part)
             child = os.open(part, flags, dir_fd=fd)
             os.close(fd)
             fd = child
-            if snapshot(os.fstat(fd))[:3] != entries[parent][:3] or mount_id(fd) != mnt:
-                raise OSError("索引子目录发生变化")
-        name = parts[-1]
+            expected = approved.get(parent)
+            if expected is None:
+                raise OSError("父目录不在预览清单中")
+            now = os.fstat(fd)
+            # 目录内容变化会改变 mtime/ctime；只固定目录身份、类型和挂载点。
+            if ([now.st_dev, now.st_ino, now.st_mode] != expected[:3]
+                    or not eligible(now)):
+                raise OSError("索引父目录身份或权限发生变化")
+            if mount_id(fd) != mnt:
+                raise OSError("索引父目录挂载点发生变化")
+        return fd, parts[-1]
+    except Exception:
+        os.close(fd)
+        raise
+
+def remove_approved(root, rel, approved, current, mnt):
+    expected = approved[rel]
+    fd, name = open_parent(root, rel, approved, mnt)
+    try:
         now = os.stat(name, dir_fd=fd, follow_symlinks=False)
         if not eligible(now):
-            raise OSError("索引权限发生变化")
-        if stat.S_ISDIR(now.st_mode):
-            if snapshot(now)[:3] != entries[rel][:3]:
-                raise OSError("索引目录已被替换")
-            os.rmdir(name, dir_fd=fd)
-        else:
-            if snapshot(now) != entries[rel]:
-                raise OSError("索引文件已被替换")
-            os.unlink(name, dir_fd=fd)
+            return "changed"
+        if stat.S_ISDIR(expected[2]):
+            # 目录允许因新增/删除子项而改变时间戳；身份不变且最终为空才删除。
+            if not stat.S_ISDIR(now.st_mode) or [now.st_dev, now.st_ino, now.st_mode] != expected[:3]:
+                return "changed"
+            try:
+                os.rmdir(name, dir_fd=fd)
+                return "removed"
+            except OSError:
+                return "not_empty"
+        # 文件必须与预览时完全一致；新文件、替换文件、正在变化的文件一律保留。
+        if not stat.S_ISREG(now.st_mode) or snapshot(now) != expected:
+            return "changed"
+        obj = os.open(name, os.O_PATH | os.O_NOFOLLOW, dir_fd=fd)
+        try:
+            if snapshot(os.fstat(obj)) != expected or mount_id(obj) != mnt:
+                return "changed"
+        finally:
+            os.close(obj)
+        os.unlink(name, dir_fd=fd)
+        return "removed"
     finally:
         os.close(fd)
 
@@ -1460,40 +1499,72 @@ def main():
             with open(plan, "x") as out:
                 json.dump(None, out)
         return 0
+
+    root_stat = os.fstat(fd)
     mnt = mount_id(fd)
     if action == "apply":
         with open(plan, encoding="ascii") as source:
-            approved = json.load(source)
-        if approved is None:
+            approved_record = json.load(source)
+        if approved_record is None:
             raise OSError("索引目录在预览后才创建")
-        lock = os.open("lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o640, dir_fd=fd)
+        approved_root, approved_mnt, approved, approved_skipped = approved_record
+        if [root_stat.st_dev, root_stat.st_ino, root_stat.st_mode] != approved_root:
+            raise OSError("APT 索引根目录身份发生变化")
+        if mnt != approved_mnt:
+            raise OSError("APT 索引根目录挂载点发生变化")
+        # 持有 APT lists 锁后再检查，防止与正常索引更新并发。
+        lock = os.open("lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK,
+                       0o640, dir_fd=fd)
         st = os.fstat(lock)
-        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or st.st_uid != 0 or mount_id(lock) != mnt:
-            raise OSError("索引锁异常")
+        if (not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or
+                st.st_uid != 0 or mount_id(lock) != mnt):
+            raise OSError("APT 索引锁异常")
         fcntl.lockf(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    else:
+        approved = approved_skipped = None
+
     entries, skipped = {}, set()
     scan(fd, "", mnt, entries, skipped)
-    record = [snapshot(parent)[:3], mnt, entries, sorted(skipped)]
-    targets = [k for k in entries if k not in reserved and k not in skipped]
+
     if action == "preview":
+        record = [[root_stat.st_dev, root_stat.st_ino, root_stat.st_mode],
+                  mnt, entries, sorted(skipped)]
         with open(plan, "x", encoding="ascii") as out:
             json.dump(record, out)
         if skipped:
-            print("  [注意]  已跳过链接、独立挂载点或权限异常的索引项目。", file=sys.stderr)
-    else:
-        if record != approved:
-            raise OSError("索引在预览后有变化")
-        # 保留工作目录本身。缺失时按系统账户重建，不修改已有目录的所有权。
-        for name in reserved:
-            if name not in entries and name not in skipped:
-                os.mkdir(name, 0o700 if name == "partial" else 0o755, dir_fd=fd)
-                if name == "partial" and apt_uid != 0:
-                    os.chown(name, apt_uid, -1, dir_fd=fd, follow_symlinks=False)
-                if name == "auxfiles":
-                    os.chmod(name, 0o755, dir_fd=fd)
-        for rel in sorted(targets, key=lambda p: p.count("/"), reverse=True):
-            remove_checked(fd, rel, entries, mnt)
-    return len(targets)
+            print("  [注意]  已跳过链接、独立挂载点或权限异常的索引项目。",
+                  file=sys.stderr)
+        return len([p for p in entries if p not in reserved and p not in skipped])
+
+    # 增量复核：只处理预览时批准且当前仍保持身份/属性的对象。
+    # 新增项目不加入本次清理；已消失或变化的项目单独跳过。
+    removed = changed = vanished = added = 0
+    approved_paths = set(approved)
+    current_paths = set(entries)
+    added = len(current_paths - approved_paths)
+    vanished = len(approved_paths - current_paths)
+    skipped_now = set(skipped) | set(approved_skipped)
+    candidates = [
+        path for path in approved
+        if path not in reserved and path not in skipped_now
+        and not has_skipped_ancestor(path, skipped_now)
+    ]
+    # 先删除文件，再从最深层向上尝试 rmdir；绝不递归删除目录。
+    files = [p for p in candidates if not stat.S_ISDIR(approved[p][2])]
+    dirs = [p for p in candidates if stat.S_ISDIR(approved[p][2])]
+    for rel in files + sorted(dirs, key=lambda p: p.count("/"), reverse=True):
+        if rel not in current_paths:
+            continue
+        result = remove_approved(fd, rel, approved, entries, mnt)
+        if result == "removed":
+            removed += 1
+        elif result in ("changed", "not_empty"):
+            changed += 1
+    if added or changed or vanished or skipped_now:
+        print("  [提示] APT 索引逐项复核：已清理 %d 项，新增 %d 项、变化/占用 %d 项、已消失 %d 项；异常路径已保留。" %
+              (removed, added, changed, vanished), file=sys.stderr)
+    # 仅在根目录、锁或安全边界无法确认时返回失败；普通动态变化不阻断其他清理。
+    return removed
 
 try:
     print(main())
@@ -1508,10 +1579,9 @@ PYAPT
         ui_field "软件索引" "待清理 $count 项，含发行信息和下载残留"
     else
         ui_field "软件索引" "已清理 $count 项索引缓存"
-        if (( count )); then info "下次安装或升级前，请运行 apt-get update。"; fi
+        if (( count )); then info "下次安装或升级软件前，请运行 apt-get update。"; fi
     fi
 }
-
 clean_apt_lists_review() {
     if (( !can_scan )); then info "索引检查不可用，已保留索引。"; return 0; fi
     if (( !indexes_ready )); then warn "索引未通过预览，已保留。"; return 1; fi
