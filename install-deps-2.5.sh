@@ -56,6 +56,8 @@ CHECK_ONLY=0
 ARCHIVE=0
 UI_COLS=64
 UI_COLOR=0
+UI_HELP_MODE=0
+RESULT_SHOWN=0
 OPTIONAL=0
 IN_TRANSACTION=0
 BASE_ERRORS=0
@@ -209,21 +211,33 @@ ui_rule() {
     printf '\n'
 }
 
-ui_title() {
-    printf '\n  '
-    ui_paint '1;36' "$1"
-    if [[ -n "${2:-}" ]]; then printf '  %s' "$2"; fi
-    printf '\n'
-    ui_rule
-}
-
-# 帮助菜单分区标题，与主界面的分区层级保持一致。
+# 帮助菜单分区标题保持原有层级与样式。
 ui_section() {
     printf '\n  '
     ui_paint '1' "$1"
     printf '\n'
 }
 
+ui_title() {
+    if (( UI_HELP_MODE )); then
+        printf '\n  '
+        ui_paint '1;36' "$1"
+        if [[ -n "${2:-}" ]]; then printf '  %s' "$2"; fi
+        printf '\n'
+        ui_rule
+        return
+    fi
+    printf '\n  '
+    ui_paint '1;36' "$1"
+    if [[ -n "${2:-}" ]]; then
+        printf '  '
+        ui_paint '2' "$2"
+    fi
+    printf '\n'
+    ui_rule
+}
+
+# 帮助菜单保持原有样式；执行过程使用统一的步骤标题。
 ui_step() {
     if [[ -n "$LOG_FILE" ]]; then log_message "[$1/5] $2"; fi
     printf '\n  '
@@ -233,23 +247,37 @@ ui_step() {
     printf '\n'
 }
 
-# 第一列固定为 16 个显示单元，标签仅使用 ASCII 和汉字。
+# 第一列固定对齐；执行输出的标签使用次要色，状态值按语义着色。
 ui_field() {
     local label="$1" value="$2" color="${3:-0}" ascii gap
-    ascii="${label//[![:ascii:]]/}"
-    gap=$((16 - ${#ascii} - (${#label} - ${#ascii}) * 2 / 3))
-    if (( gap < 1 )); then gap=1; fi
-    if (( UI_COLS < 36 && ${#value} > UI_COLS - 16 )); then
-        printf '  %s\n    ' "$label"
-        ui_text "$value" 4
+    if (( UI_HELP_MODE )); then
+        ascii="${label//[![:ascii:]]/}"
+        gap=$((16 - ${#ascii} - (${#label} - ${#ascii}) * 2 / 3))
+        if (( gap < 1 )); then gap=1; fi
+        if (( UI_COLS < 36 && ${#value} > UI_COLS - 16 )); then
+            printf '  %s\n    ' "$label"
+            ui_text "$value" 4
+            return 0
+        fi
+        printf '  %s%*s' "$label" "$gap" ''
+        if [[ "$color" != 0 ]] && (( ${#value} <= UI_COLS - 16 )); then
+            ui_paint "$color" "$value"
+            printf '\n'
+        else
+            ui_text "$value" 18
+        fi
         return 0
     fi
-    printf '  %s%*s' "$label" "$gap" ''
-    if [[ "$color" != 0 ]] && (( ${#value} <= UI_COLS - 16 )); then
+    ascii="${label//[![:ascii:]]/}"
+    gap=$((20 - ${#ascii} - (${#label} - ${#ascii}) * 2 / 3))
+    (( gap >= 2 )) || gap=2
+    printf '  '
+    printf '%s%*s' "$label" "$gap" ''
+    if [[ "$color" != 0 ]] && (( ${#value} <= UI_COLS - 20 )); then
         ui_paint "$color" "$value"
         printf '\n'
     else
-        ui_text "$value" 18
+        ui_text "$value" 22
     fi
 }
 
@@ -263,14 +291,15 @@ ui_line() {
     ui_text "$3" 10
 }
 
-info()      { ui_line 36 提示 "$*"; }
-ok()        { ui_line '1;32' 通过 "$*"; }
-installed() { ui_line 32 就绪 "$*"; }
+# 执行输出状态词与颜色一一对应，避免同义状态混用。
+info()      { ui_line 36 信息 "$*"; }
+ok()        { ui_line '1;32' 成功 "$*"; }
+installed() { ui_line '32' 就绪 "$*"; }
 missing()   { ui_line 33 缺少 "$*"; }
-err()       { ui_line '1;31' 失败 "$*" >&2; }
+err()       { ui_line '1;31' 错误 "$*" >&2; }
 warn() {
     WARNING_COUNT=$((WARNING_COUNT + 1))
-    ui_line '1;33' 注意 "$*" >&2
+    ui_line '1;33' 警告 "$*" >&2
 }
 die() {
     err "$*"
@@ -368,36 +397,82 @@ validate_root_file() {
 # shellcheck disable=SC2329  # EXIT 信号处理函数
 cleanup() {
     local rc=$?
-    local tmp
+    local tmp choice
     trap - ERR EXIT
     trap '' INT TERM HUP
     set +e
+
+    # 失败时允许用户在退出前查看完整日志；成功时不询问，直接删除。
+    if (( rc != 0 )) && [[ -n "$LOG_FILE" && -f "$LOG_FILE" && -t 0 && -t 1 ]]; then
+        printf '\n'
+        if (( !RESULT_SHOWN )); then
+            ui_rule
+            ui_title "执行未完成"
+            ui_line '1;31' 错误 "本次执行未成功完成。"
+            printf '\n'
+        fi
+        while :; do
+            printf '  '
+            ui_paint '1;36' '[1]'
+            printf '  查看详细日志\n  '
+            ui_paint '1;36' '[0]'
+            printf '  退出并清理临时文件\n\n  请选择 [1] > '
+            if ! IFS= read -r choice; then
+                choice=0
+            fi
+            # 默认选项为 1：直接回车查看详细日志。
+            [[ -n "$choice" ]] || choice=1
+            case "$choice" in
+                1)
+                    printf '\n'
+                    ui_title "详细执行日志"
+                    if [[ -s "$LOG_FILE" ]]; then
+                        sed 's/^/  /' "$LOG_FILE"
+                    else
+                        ui_line 33 信息 "详细日志为空。"
+                    fi
+                    printf '\n'
+                    ui_line 36 信息 "日志查看完毕，退出时将自动删除。"
+                    break
+                    ;;
+                0)
+                    break
+                    ;;
+                *)
+                    ui_line '1;33' 警告 "输入无效，请输入 1 或 0。"
+                    printf '\n'
+                    ;;
+            esac
+        done
+    fi
+
     for tmp in "$APT_GUARD_DIR" "$APT_TEMP_DIR" "$WORK_DIR"; do
         if [[ -n "$tmp" && -d "$tmp" && ! -L "$tmp" ]]; then
-            rm -rf --one-file-system -- "$tmp" ||
-                warn "临时目录清理失败（$tmp）"
+            rm -rf --one-file-system -- "$tmp" || {
+                printf '错误：临时目录清理失败（%s）\n' "$tmp" >&2
+                rc=1
+            }
         fi
     done
     if [[ -n "$LOG_FILE" && -f "$LOG_FILE" ]]; then
-        if (( rc != 0 || VERBOSE )); then
-            printf '\n' >&2
-            ui_field "详细日志" "$LOG_FILE" >&2
-        else
-            rm -f -- "$LOG_FILE"
-        fi
+        rm -f -- "$LOG_FILE" || {
+            printf '错误：临时日志删除失败（%s）\n' "$LOG_FILE" >&2
+            rc=1
+        }
     fi
     exit "$rc"
 }
 
 show_help() {
     local filename="${0##*/}"
+    UI_HELP_MODE=1
     ui_title "系统依赖检查与安装" "v$SCRIPT_VERSION"
     ui_section "用法"
     ui_field '仅检查' "bash $filename --check"
     ui_field '检查并补装' "sudo bash $filename [选项]"
     ui_section "选项"
     ui_field '-c, --check' '仅检查，不安装软件或启动服务'
-    ui_field '-v, --verbose' '显示命令输出并保留详细日志'
+    ui_field '-v, --verbose' '显示命令及底层执行输出（退出时仍自动删除日志）'
     ui_field '    --archive' '本次运行临时使用 Debian / Ubuntu 官方归档备用源'
     ui_field '-h, --help' '显示帮助'
     ui_field '-V, --version' '显示版本'
@@ -3144,7 +3219,7 @@ install_compose() {
 
 check_plugins() {
     if (( !DOCKER_AVAILABLE )); then
-        ui_line 33 跳过 "Docker 客户端不可用，未检查插件。"
+        ui_line '33' 跳过 "Docker 客户端不可用，未检查插件。"
         return 0
     fi
     probe_compose
@@ -3274,7 +3349,7 @@ check_system() {
     local mode="检查并补装"
     if (( CHECK_ONLY )); then mode="仅检查"; fi
     ui_title "系统依赖" "v$SCRIPT_VERSION"
-    ui_step 1 "系统环境"
+    ui_step 1 "系统环境识别"
     ui_field "运行模式" "$mode"
     ui_field "操作系统" "$OS_PRETTY"
     ui_field "系统架构" "$ARCH"
@@ -3322,7 +3397,7 @@ check_base() {
     local package reason desc
     local -a packages=()
     if (( BASE_UNKNOWN )); then
-        ui_line 33 跳过 "包数据库不可用，未判断基础依赖。"
+        ui_line '33' 跳过 "包数据库不可用，未判断基础依赖。"
         return 0
     fi
     for package in "${BASE_PACKAGES[@]}"; do
@@ -3395,7 +3470,8 @@ final_check() {
 show_result() {
     local n=$((${#MISSING_PACKAGES[@]} + BASE_ERRORS)) service
     local display_source="$SOURCE_MODE"
-    ui_step 5 "检查结果"
+    RESULT_SHOWN=1
+    ui_step 5 "执行结果汇总"
     ui_rule
     if (( BASE_UNKNOWN )); then
         ui_field "基础依赖" "无法确认" 33
@@ -3443,7 +3519,7 @@ show_result() {
     if [[ "$OS_FAMILY" == rpm ]] && (( RPM_AUDIT_COUNT || !RPM_AUDIT_AVAILABLE )); then
         ui_field "RPM 诊断" "$RPM_AUDIT_STATUS" 33
     fi
-    if (( WARNING_COUNT )); then ui_field "注意事项" "$WARNING_COUNT 条" 33; fi
+    if (( WARNING_COUNT )); then ui_field "警告事项" "$WARNING_COUNT 条" 33; fi
     ui_rule
     if (( ERROR_COUNT )); then
         err "$ERROR_COUNT 项检查未通过，请查看上方提示。"
@@ -3473,11 +3549,11 @@ main() {
     detect_os
     init_environment
     check_system
-    ui_step 2 "基础依赖"
+    ui_step 2 "基础依赖检查"
     check_base
-    ui_step 3 "Docker 引擎"
+    ui_step 3 "Docker Engine 检查与安装"
     check_engine
-    ui_step 4 "Docker 插件"
+    ui_step 4 "Compose / Buildx 检查"
     check_plugins
     if (( !CHECK_ONLY )); then
         detect_docker_source
