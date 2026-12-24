@@ -2,9 +2,9 @@
 # shellcheck shell=bash
 #
 # Linux VPS 系统清理工具
-# Version: 4.6-r1
+# Version: 4.6-r4
 # Base version: 4.6
-# Revision: 1
+# Revision: 4
 #
 # Debian / Ubuntu / CentOS Linux / CentOS Stream
 # 按系统标识、包管理器和本地命令判断能力，不限制发行版本号。
@@ -29,7 +29,7 @@ if (( BASH_VERSINFO[0] < 4 )); then
 fi
 
 set -Eeuo pipefail
-readonly SCRIPT_VERSION="4.6-r1"
+readonly SCRIPT_VERSION="4.6-r4"
 readonly SCRIPT_NAME="Linux VPS 系统清理工具"
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin:/usr/local/sbin:/usr/local/bin
 export SYSTEMD_PAGER=cat SYSTEMD_COLORS=0
@@ -51,7 +51,11 @@ readonly SCHEDULE_LOG_DIR=/var/log/sys-clean
 
 # ── 终端显示 ────────────────────────────────────────────
 
+# 统一界面规范：标题/选项使用青色，提示使用蓝色，成功使用绿色，
+# 警告使用黄色，错误使用红色；非交互输出自动禁用颜色。
 UI_WIDTH=66
+UI_C_TITLE='1;36' UI_C_SECTION='1' UI_C_MENU='1;36' UI_C_NORMAL=''
+UI_C_INFO=36 UI_C_SUCCESS='1;32' UI_C_WARNING='1;33' UI_C_ERROR='1;31'
 UI_PICK='' UI_ASK='' UI_END=''
 MENU_BACK=0
 
@@ -65,8 +69,8 @@ ui_init() {
         if (( UI_WIDTH < 24 )); then UI_WIDTH=24; fi
     fi
     if [[ -t 2 && -n "${TERM:-}" && "$TERM" != dumb && ! ${NO_COLOR+x} ]]; then
-        UI_PICK=$'\033[1;36m'
-        UI_ASK=$'\033[1;33m'
+        UI_PICK=$'\033['"${UI_C_TITLE}"'m'
+        UI_ASK=$'\033['"${UI_C_WARNING}"'m'
         UI_END=$'\033[0m'
     fi
 }
@@ -163,14 +167,14 @@ ui_rule() {
     ui_line 2 "${rule// /-}"
 }
 
-ui_title()   { printf '\n'; ui_line '1;36' "$1" "${2:+  $2}"; ui_rule; }
-ui_section() { ui_line '1' "$1" "${2:+  $2}"; }
-info()       { ui_line 36 '[提示]' "  $*"; }
-log()        { ui_line '1;32' '[完成]' "  $*"; }
-warn()       { ui_line '1;33' '[注意]' "  $*" >&2; }
-err()        { ui_line '1;31' '[错误]' "  $*" >&2; }
-fail()       { ui_line '1;31' '[失败]' "  $*" >&2; }
-cancelled()  { ui_line 36 '[取消]' "  $*" >&2; }
+ui_title()   { printf '\n'; ui_line "$UI_C_TITLE" "$1" "${2:+  $2}"; ui_rule; }
+ui_section() { ui_line "$UI_C_SECTION" "$1" "${2:+  $2}"; }
+info()       { ui_line "$UI_C_INFO" '[提示]' "  $*"; }
+log()        { ui_line "$UI_C_SUCCESS" '[完成]' "  $*"; }
+warn()       { ui_line "$UI_C_WARNING" '[注意]' "  $*" >&2; }
+err()        { ui_line "$UI_C_ERROR" '[错误]' "  $*" >&2; }
+fail()       { ui_line "$UI_C_ERROR" '[失败]' "  $*" >&2; }
+cancelled()  { ui_line "$UI_C_INFO" '[取消]' "  $*" >&2; }
 ui_note()    { printf '  '; ui_wrap "$*" 2; }
 
 ui_field() {
@@ -211,7 +215,7 @@ ui_status() {
 }
 
 ui_item() {
-    local padded color='1;36'
+    local padded color="$UI_C_MENU"
     if [[ "$1" == 0 ]]; then color='1'; fi
     if [[ -z "${3:-}" ]]; then
         ui_line "$color" "[$1]" "  $2"
@@ -2426,7 +2430,7 @@ ui_directory_usage() {
         /var/log /tmp /var/tmp 2>/dev/null)
     journal="$(LC_ALL=C timeout -k 2 30 journalctl --disk-usage 2>/dev/null |
         awk '/take up / {sub(/^.*take up /,""); print $1; exit}')" || journal=''
-    ui_line '1;36' "常用目录占用"
+    ui_line "$UI_C_TITLE" "常用目录占用"
     ui_field "日志" "/var/log ${sizes[/var/log]:-未知}${journal:+    systemd 日志 $journal}"
     ui_field "临时文件" "/tmp ${sizes[/tmp]:-未知}    /var/tmp ${sizes[/var/tmp]:-未知}"
     if [[ "$PKG_MANAGER" == apt ]]; then
@@ -2439,7 +2443,7 @@ ui_directory_usage() {
 ui_docker_usage() {
     local version usage
     version="$(docker_cli version --format '{{.Server.Version}}' 2>/dev/null)" || version=''
-    ui_line '1;36' "Docker 占用" "${version:+    v$version}"
+    ui_line "$UI_C_TITLE" "Docker 占用" "${version:+    v$version}"
     if ! usage="$(LC_ALL=C docker_cli system df 2>/dev/null)"; then
         warn "暂时无法读取 Docker 占用。"
         return 0
@@ -3195,7 +3199,7 @@ ui_timer_times() {
 # 两处使用相同的输入行，单独提示回车的实际作用。
 ui_read_task_id() {
     printf '\n'
-    ui_line 36 '[回车]' "  $2"
+    ui_line "$UI_C_INFO" '[回车]' "  $2"
     read -r -p "  ${UI_PICK}请输入任务编号${UI_END} [0 返回] > " "$1"
 }
 
@@ -3257,20 +3261,51 @@ schedule_list() {
 }
 
 schedule_delete() {
-    local id answer action rc=0
+    local id answer action rc=0 all_rc=0 count=0
+    local -a task_ids=()
     if ! has_systemd; then warn "systemd 未运行，暂时无法删除任务。"; pause; return 0; fi
     schedule_list "删除定时任务" || { pause; return 0; }
+    printf '\n'
+    ui_line "$UI_C_INFO" "[ALL]" "  删除全部定时任务"
     ui_read_task_id id "取消删除" || return 0
     [[ -n "$id" && "$id" != 0 ]] || return 0
-    [[ "$id" =~ ^[0-9]{14}x{0,32}$ ]] || { warn "任务编号格式不正确。"; pause; return 0; }
 
-    if ! schedule_unit_exists "$id"; then
-        warn "没有找到该定时任务。"
-        pause
-        return 0
+    if [[ "${id,,}" == all ]]; then
+        local file task_id
+        for file in "$UNIT_DIR/$SCHEDULE_UNIT_PREFIX"-*.timer; do
+            [[ -f "$file" && ! -L "$file" ]] || continue
+            task_id="${file##*/}"
+            task_id="${task_id#"$SCHEDULE_UNIT_PREFIX-"}"
+            task_id="${task_id%.timer}"
+            [[ "$task_id" =~ ^[0-9]{14}x{0,32}$ ]] || continue
+            task_ids+=("$task_id")
+        done
+        count=${#task_ids[@]}
+        (( count > 0 )) || { info "没有可删除的定时任务。"; pause; return 0; }
+        ui_rule
+        warn "即将删除全部 ${count} 个定时任务。"
+        if ! confirm "确认删除全部定时任务？"; then
+            info "已取消删除。"
+            pause
+            return 0
+        fi
+    else
+        [[ "$id" =~ ^[0-9]{14}x{0,32}$ ]] || { warn "任务编号格式不正确。"; pause; return 0; }
+        if ! schedule_unit_exists "$id"; then
+            warn "没有找到该定时任务。"
+            pause
+            return 0
+        fi
+        task_ids+=("$id")
+        count=1
     fi
+
     ui_rule
-    ui_field "选中任务" "$id"
+    if (( count > 1 )); then
+        ui_field "删除范围" "全部 ${count} 个定时任务"
+    else
+        ui_field "选中任务" "${task_ids[0]}"
+    fi
     ui_item 1 "仅删除任务" "保留摘要和详细日志"
     ui_item 2 "删除任务和日志" "删除后无法恢复"
     ui_item 0 "取消删除" "直接回车也可取消"
@@ -3283,60 +3318,162 @@ schedule_delete() {
             *) warn "请选择 1 或 2，输入 0 取消。" ;;
         esac
     done
-    manage_unit delete "$id" "$action" || rc=$?
-    case "$rc" in
-        0) ;;
-        2) warn "任务已删除，执行日志未能全部删除，请检查 $SCHEDULE_LOG_DIR。" ;;
-        *) err "删除定时任务失败，未删除日志。请检查上方错误。" ;;
-    esac
+
+    for id in "${task_ids[@]}"; do
+        printf '\n'
+        info "正在删除定时任务 $id ..."
+        rc=0
+        manage_unit delete "$id" "$action" || rc=$?
+        case "$rc" in
+            0) ;;
+            2)
+                warn "任务 $id 已删除，但执行日志未能全部删除。"
+                all_rc=2
+                ;;
+            *)
+                err "任务 $id 删除失败，已继续处理其他任务。"
+                all_rc=1
+                ;;
+        esac
+    done
+    if (( count > 1 )); then
+        if (( all_rc == 0 )); then info "全部任务处理完成。"
+        else warn "批量删除已结束，部分任务或日志处理失败，请检查上方结果。"; fi
+    fi
     pause
-    return "$rc"
+    return "$all_rc"
 }
 
-schedule_view_logs() {
-    local id logfile latest_id="" latest_time=0 file stamp
+# 摘要和详细日志共用任务选择逻辑：单任务直接查看，多任务先选择编号。
+schedule_choose_log_task() {
+    local kind="$1" file base id stamp display_time status timer_file plan profile interval_value
+    local -a ids=()
+    local -A dates=() statuses=() plans=() profiles=()
+    local choice found=0
+    [[ "$kind" == summary || "$kind" == detail ]] || return 1
     if [[ -e "$SCHEDULE_LOG_DIR" || -L "$SCHEDULE_LOG_DIR" ]]; then
         ensure_schedule_log_dir read || return 1
     fi
 
-    # 选择最近一次实际写入摘要的任务；删除任务后保留的摘要也可查看。
-    if [[ -d "$SCHEDULE_LOG_DIR" ]]; then
-        for file in "$SCHEDULE_LOG_DIR"/*.log; do
-            [[ -f "$file" && "$file" != *.detail.log ]] || continue
-            id="${file##*/}"
-            id="${id%.log}"
-            [[ "$id" =~ ^(manual|[0-9]{14}x{0,32})$ ]] || continue
-            validate_schedule_log_file "$file" || continue
-            grep -q '^定时清理执行记录$' "$file" 2>/dev/null || continue
+    # 先以当前存在的定时任务为准，确保选择界面能展示执行计划和清理类型。
+    for timer_file in "$UNIT_DIR/$SCHEDULE_UNIT_PREFIX"-*.timer; do
+        [[ -f "$timer_file" && ! -L "$timer_file" ]] || continue
+        id="${timer_file##*/}"
+        id="${id#"$SCHEDULE_UNIT_PREFIX-"}"
+        id="${id%.timer}"
+        [[ "$id" =~ ^[0-9]{14}x{0,32}$ ]] || continue
+        ids+=("$id")
+        status="$(timeout -k 5 10 systemctl is-enabled "${SCHEDULE_UNIT_PREFIX}-${id}.timer" 2>/dev/null || true)"
+        case "$status" in
+            enabled|enabled-runtime) status="已启用" ;;
+            disabled) status="已停用" ;;
+            masked|masked-runtime) status="已屏蔽" ;;
+            *) status="状态未知" ;;
+        esac
+        statuses["$id"]="$status"
+        plan="$(awk -F= '$1 == "OnCalendar" {sub(/^[^=]*=/, ""); print; exit}' "$timer_file" 2>/dev/null || true)"
+        if [[ -z "$plan" ]]; then
+            interval_value="$(awk -F= '$1 == "OnUnitActiveSec" {sub(/^[^=]*=/, ""); print; exit}' "$timer_file" 2>/dev/null || true)"
+            interval_value="$(sed -E 's/min/ 分钟/g; s/h/ 小时/g; s/d/ 天/g' <<< "$interval_value")"
+            plan="每隔 ${interval_value:-未知} 执行一次"
+        else
+            plan="$(sed -E 's/^Mon \*-\*-\* /每周一 /; s/^Tue \*-\*-\* /每周二 /; s/^Wed \*-\*-\* /每周三 /; s/^Thu \*-\*-\* /每周四 /; s/^Fri \*-\*-\* /每周五 /; s/^Sat \*-\*-\* /每周六 /; s/^Sun \*-\*-\* /每周日 /; s/^\*-\*-\* /每天 /; s/^\*-\*-([0-9]+) /每月 \1 日 /' <<< "$plan")"
+        fi
+        plans["$id"]="$plan"
+        profile="$(sed -nE 's/.*--scheduled[[:space:]]+(safe-docker|deep-docker|safe|deep|docker)([[:space:]]|$).*/\1/p' "$UNIT_DIR/$SCHEDULE_UNIT_PREFIX-$id.service" 2>/dev/null | head -n1 || true)"
+        if [[ -n "$profile" ]]; then
+            profile="$(schedule_profile_label "$profile")"
+            profile="${profile%%（*}"
+            profile="${profile/Docker 定时清理/Docker 清理}"
+        else profile="未知，请检查服务文件"; fi
+        profiles["$id"]="$profile"
+
+        if [[ "$kind" == summary ]]; then file="$SCHEDULE_LOG_DIR/$id.log"
+        else file="$SCHEDULE_LOG_DIR/$id.detail.log"; fi
+        if [[ -f "$file" ]] && validate_schedule_log_file "$file"; then
             stamp="$(stat -c %Y -- "$file" 2>/dev/null || echo 0)"
-            [[ "$stamp" =~ ^[0-9]+$ ]] || continue
-            if (( stamp > latest_time )); then
-                latest_time="$stamp"
-                latest_id="$id"
-            fi
-        done
+            [[ "$stamp" =~ ^[0-9]+$ ]] || stamp=0
+            display_time="$(date -d "@$stamp" '+%Y-%m-%d %H:%M:%S' 2>/dev/null || echo 未知)"
+        else display_time="暂无记录"; fi
+        dates["$id"]="$display_time"
+    done
+
+    # 兼容保留日志的已删除任务及手动执行记录；无法恢复的计划和类型明确标注。
+    if (( ${#ids[@]} == 0 )) && [[ -d "$SCHEDULE_LOG_DIR" ]]; then
+        if [[ "$kind" == summary ]]; then
+            for file in "$SCHEDULE_LOG_DIR"/*.log; do
+                [[ -f "$file" && "$file" != *.detail.log ]] || continue
+                base="${file##*/}"; id="${base%.log}"
+                [[ "$id" =~ ^(manual|[0-9]{14}x{0,32})$ ]] || continue
+                validate_schedule_log_file "$file" || continue
+                grep -q '^定时清理执行记录$' "$file" 2>/dev/null || continue
+                found=0; for base in "${ids[@]}"; do [[ "$base" == "$id" ]] && found=1; done
+                (( found )) && continue
+                ids+=("$id"); statuses["$id"]="$([[ "$id" == manual ]] && echo 手动记录 || echo 任务已删除)"
+                plans["$id"]="不可用（任务已删除或手动执行）"; profiles["$id"]="日志中记录"
+                stamp="$(stat -c %Y -- "$file" 2>/dev/null || echo 0)"
+                dates["$id"]="$(date -d "@$stamp" '+%Y-%m-%d %H:%M:%S' 2>/dev/null || echo 未知)"
+            done
+        else
+            for file in "$SCHEDULE_LOG_DIR"/*.detail.log; do
+                [[ -f "$file" ]] || continue
+                base="${file##*/}"; id="${base%.detail.log}"
+                [[ "$id" =~ ^(manual|[0-9]{14}x{0,32})$ ]] || continue
+                validate_schedule_log_file "$file" || continue
+                found=0; for base in "${ids[@]}"; do [[ "$base" == "$id" ]] && found=1; done
+                (( found )) && continue
+                ids+=("$id"); statuses["$id"]="$([[ "$id" == manual ]] && echo 手动记录 || echo 任务已删除)"
+                plans["$id"]="不可用（任务已删除或手动执行）"; profiles["$id"]="日志中记录"
+                stamp="$(stat -c %Y -- "$file" 2>/dev/null || echo 0)"
+                dates["$id"]="$(date -d "@$stamp" '+%Y-%m-%d %H:%M:%S' 2>/dev/null || echo 未知)"
+            done
+        fi
     fi
 
-    ui_title "定时任务执行摘要" "最近执行的任务"
-    if [[ -z "$latest_id" ]]; then
-        info "暂无定时任务执行记录。"
+    if (( ${#ids[@]} == 0 )); then REPLY=""; return 1; fi
+    if (( ${#ids[@]} == 1 )); then REPLY="${ids[0]}"; return 0; fi
+
+    ui_clear
+    if [[ "$kind" == summary ]]; then ui_title "选择执行摘要任务"
+    else ui_title "选择详细日志任务"; fi
+    for id in "${ids[@]}"; do
+        printf '\n'
+        ui_field "任务编号" "$id    ${statuses[$id]}"
+        ui_field "执行计划" "${plans[$id]}"
+        ui_field "清理类型" "${profiles[$id]}"
+        ui_field "日志更新时间" "${dates[$id]}"
+    done
+    ui_read_task_id choice "取消查看" || return 1
+    [[ -n "$choice" && "$choice" != 0 ]] || return 1
+    for id in "${ids[@]}"; do
+        if [[ "$choice" == "$id" ]]; then REPLY="$id"; return 0; fi
+    done
+    warn "没有找到该任务的日志编号。"
+    return 1
+}
+
+schedule_view_logs() {
+    local id logfile
+    if ! schedule_choose_log_task summary; then
+        info "暂无可选择的执行摘要记录，或已取消查看。"
         return 0
     fi
-
-    logfile="${SCHEDULE_LOG_DIR}/${latest_id}.log"
+    id="$REPLY"
+    ui_title "定时任务执行摘要" "所选任务的执行历史"
+    logfile="${SCHEDULE_LOG_DIR}/${id}.log"
     validate_schedule_log_file "$logfile" || return 1
-    [[ -f "$logfile" ]] || { info "暂无定时任务执行记录。"; return 0; }
+    [[ -f "$logfile" ]] || { info "暂无该任务的执行摘要记录。"; return 0; }
 
-    ui_field "任务编号" "$latest_id"
+    ui_field "任务编号" "$id"
     ui_field "执行历史" "全部已保存的记录，按时间从新到旧排列"
     printf '\n'
 
     # 按记录解析不同版本的摘要，不回写历史文件，也不套用最新详情。
     local green='' yellow='' red='' reset=''
     if ui_color_enabled; then
-        green=$'\033[1;32m'
-        yellow=$'\033[1;33m'
-        red=$'\033[1;31m'
+        green=$'\033['"${UI_C_SUCCESS}"$'m'
+        yellow=$'\033['"${UI_C_WARNING}"$'m'
+        red=$'\033['"${UI_C_ERROR}"$'m'
         reset=$'\033[0m'
     fi
     LC_ALL=C awk -v width="$UI_WIDTH" -v green="$green" -v yellow="$yellow" -v red="$red" -v reset="$reset" '
@@ -3408,55 +3545,13 @@ schedule_view_logs() {
 }
 
 schedule_view_detail_logs() {
-    local file base id choice latest_id="" latest=0 stamp display_time
-    local -a ids=()
-    local -A dates=()
-    ui_clear
-    if [[ -e "$SCHEDULE_LOG_DIR" || -L "$SCHEDULE_LOG_DIR" ]]; then
-        ensure_schedule_log_dir read || { pause; return 1; }
-    fi
-
-    ui_title "定时任务详细日志" "每个任务仅保留最新一份"
-    if [[ ! -d "$SCHEDULE_LOG_DIR" ]]; then
-        info "暂无详细执行日志。"
+    local choice file
+    if ! schedule_choose_log_task detail; then
+        info "暂无可选择的详细日志，或已取消查看。"
         pause
         return 0
     fi
-
-    for file in "$SCHEDULE_LOG_DIR"/*.detail.log; do
-        [[ -f "$file" ]] || continue
-        base="${file##*/}"
-        id="${base%.detail.log}"
-        [[ "$id" =~ ^(manual|[0-9]{14}x{0,32})$ ]] || continue
-        validate_schedule_log_file "$file" || continue
-        stamp="$(stat -c %Y -- "$file" 2>/dev/null || echo 0)"
-        [[ "$stamp" =~ ^[0-9]+$ ]] || stamp=0
-        display_time="$(date -d "@$stamp" '+%Y-%m-%d %H:%M:%S' 2>/dev/null || echo 未知)"
-        ids+=("$id")
-        dates["$id"]="$display_time"
-        if (( stamp > latest )); then latest="$stamp"; latest_id="$id"; fi
-    done
-    if [[ -z "$latest_id" ]]; then
-        info "没有可读取的详细日志。"
-        pause
-        return 0
-    fi
-
-    ui_section "任务编号            日志更新时间"
-    for id in "${ids[@]}"; do
-        printf -v display_time '%-18s  %s' "$id" "${dates[$id]}"
-        if [[ "$id" == "$latest_id" ]]; then
-            ui_line 36 "$display_time" "    最新"
-        else
-            ui_line '' "$display_time"
-        fi
-    done
-
-    ui_read_task_id choice "查看最新日志" || return 0
-    [[ "$choice" == 0 ]] && return 0
-    [[ -n "$choice" ]] || choice="$latest_id"
-    [[ "$choice" =~ ^(manual|[0-9]{14}x{0,32})$ ]] || { warn "任务编号格式不正确。"; pause; return 0; }
-
+    choice="$REPLY"
     file="${SCHEDULE_LOG_DIR}/${choice}.detail.log"
     validate_schedule_log_file "$file" || { pause; return 1; }
     if [[ ! -f "$file" ]]; then
@@ -3534,7 +3629,7 @@ schedule_log_cleanup_menu() {
                 pause
                 ;;
             3)
-                ui_line '1;33' "[注意]" "  删除后无法恢复，最近的执行记录也会清除。"
+                ui_line "$UI_C_WARNING" "[注意]" "  删除后无法恢复，最近的执行记录也会清除。"
                 printf '          %s\n' "运行中或状态未知的定时任务仍保留日志。"
                 if confirm "删除本工具的全部历史日志？"; then schedule_log_cleanup all; fi
                 pause
