@@ -258,11 +258,11 @@ def color(value):
 RESET = color("0")
 BOLD = color("1")
 
-CYAN = color("96")
-GREEN = color("92")
-YELLOW = color("93")
-RED = color("91")
-GRAY = color("90")
+CYAN = color("1;36")
+GREEN = color("1;32")
+YELLOW = color("1;33")
+RED = color("1;31")
+GRAY = color("2")
 TEXT = ""  # 沿用终端前景色，保证浅色和深色背景上的可读性。
 
 
@@ -3861,8 +3861,8 @@ def main_menu():
     while True:
         show_header()
         out()
-        menu_item(1, "启用自动校时", "开机自动运行，NTP 优先", GREEN)
-        menu_item(2, "取消自动校时", "停止并移除后台任务", YELLOW)
+        menu_item(1, "启用自动校时", "开机自动运行，NTP 优先", CYAN)
+        menu_item(2, "取消自动校时", "停止并移除后台任务", CYAN)
         menu_item(3, "立即校时", "设置时区并立即校时", CYAN)
         out("  [0] 退出程序")
         line()
