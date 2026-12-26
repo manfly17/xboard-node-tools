@@ -1136,7 +1136,7 @@ apt_update() {
         fi
 
         if (( attempt == 1 )) &&
-            grep -Eiq '404[[:space:]]+Not Found|Failed to fetch .*404' "$output"; then
+            apt_404_urls "$output" >/dev/null; then
             saved="$WORK_DIR/apt-update.last"
             cp -- "$output" "$saved" ||
                 die "无法保存 APT 索引 404 诊断信息。"
@@ -1381,6 +1381,43 @@ PYAPTARCHIVE
     return 0
 }
 
+# 只读取 APT 错误的 HTTP 状态字段。普通 URL、版本号或 IP 中的 404 不代表请求失败。
+# 返回值决定是否重试，输出仅包含允许切换的官方源。
+apt_404_urls() {
+    awk -v os="$OS_ID" '
+        function record(url, suite,    host) {
+            found=1
+            host=tolower(url)
+            if (os=="debian" && host !~ /^https?:\/\/(deb|security)\.debian\.org\//) return
+            if (os=="ubuntu" && host !~ /^https?:\/\/([a-z0-9-]+\.)*ubuntu\.com\//) return
+            if (os!="debian" && os!="ubuntu") return
+            sub(/\/$/, "", url)
+            sub(/\/.*/, "", suite)
+            if (url ~ /\/debian-security$/ && suite ~ /^[a-z][a-z0-9-]*$/)
+                url=url "/dists/" suite
+            if (!seen[url]++) print url
+        }
+        function is404(msg) {
+            return msg ~ /^[[:space:]]*(HTTP\/[0-9.]+[[:space:]]+)?404([[:space:]]|$)/
+        }
+        {
+            line=$0
+            sub(/^[[:space:]]+/, "", line)
+            if (pending!="" && is404(line)) record(pending, suite)
+            pending=""
+            if (line ~ /^Err:[0-9]+[[:space:]]+https?:\/\//) {
+                pending=$2
+                suite=$3
+            } else if (sub(/^((E|W|Error|Warning):[[:space:]]*)?Failed to fetch[[:space:]]+/, "", line)) {
+                url=line
+                sub(/[[:space:]].*/, "", url)
+                if (url ~ /^https?:\/\// && is404(substr(line,length(url)+1))) record(url, "")
+            }
+        }
+        END {exit !found}
+    ' "$1"
+}
+
 # 索引刷新或软件包下载遇到 HTTP 404 时先切换临时源，索引刷新成功后再写回。
 apt_recover_404() {
     local output="$1" changed=0 archive_changed=0 failed_urls="" targets='{}'
@@ -1389,35 +1426,7 @@ apt_recover_404() {
         info "缺少 Python 3，无法核对 404 对应的仓库地址；不自动改写软件源，仅刷新原仓库元数据。"
         return 0
     fi
-    failed_urls="$(python3 -Es - "$output" "$OS_ID" <<'PYAPT404CHECK'
-import re,sys
-path,os_id=sys.argv[1:3]
-lines=open(path,"r",encoding="utf-8",errors="replace").readlines()
-def official(url):
-    if os_id=="debian": return bool(re.match(r"^https?://(?:deb\.debian\.org|security\.debian\.org)/",url,re.I))
-    if os_id=="ubuntu": return bool(re.match(r"^https?://(?:[a-z0-9-]+\.)*ubuntu\.com/",url,re.I))
-    return False
-found=set()
-for i,line in enumerate(lines):
-    m=re.match(r"^\s*Err:\d+\s+(\S+)(?:[ \t]+(\S+))?",line)
-    if m:
-        url=m.group(1).rstrip(" ,:")
-        block=line[m.end(1):]
-        for following in lines[i+1:i+5]:
-            if re.match(r"^\s*(?:(?:Err|Hit|Get|Ign):\d+\s+|[EWN]:)",following): break
-            block+=following
-        if official(url) and re.search(r"\b404\b",block):
-            suite=(m.group(2) or "").split("/")[0]
-            if url.rstrip("/").endswith("/debian-security") and re.match(r"^[a-z][a-z0-9-]*$",suite):
-                url=url.rstrip("/")+"/dists/"+suite
-            found.add(url)
-    elif re.search(r"\b404\b",line,re.I) and not re.match(r"^\s*(Hit|Get|Ign):\d+",line):
-        for url in re.findall(r"https?://[^\s'\"]+",line):
-            url=url.rstrip(" ,:)]")
-            if official(url): found.add(url)
-print("\n".join(sorted(found)))
-PYAPT404CHECK
-    )" || failed_urls=""
+    failed_urls="$(apt_404_urls "$output")" || failed_urls=""
     if [[ -z "$failed_urls" ]]; then
         info "未确认是受支持的官方仓库地址 404，不自动改写软件源；仅刷新当前索引。"
         return 0
@@ -1650,13 +1659,30 @@ apt_install_safe() {
             IN_TRANSACTION=0
         fi
         if (( attempt == 1 && !IN_TRANSACTION )) &&
-            grep -Eiq 'Failed to fetch .*404|404[[:space:]]+Not Found' "$output"; then
+            apt_404_urls "$output" >/dev/null; then
             cp -- "$output" "$WORK_DIR/apt-install.last" ||
                 die "无法保存 APT 404 诊断信息。"
             rm -f -- "$output"
             warn "APT 下载阶段遇到 HTTP 404，启动一次受限的软件源恢复。"
             apt_recover_404 "$WORK_DIR/apt-install.last"
             apt_update
+
+            # 重新按原渠道核对已固定版本的候选包，再用新版本进行第二次模拟和安装。
+            # 局部队列只供本次重试使用，普通基础依赖仍按包名安装。
+            local -a DOCKER_PACKAGES=()
+            for package in "${packages[@]}"; do
+                case "$package" in
+                    docker-compose=*|docker-compose-v2=*)
+                        queue_distro_compose ;;
+                    docker.io=*|docker-cli=*|docker-buildx=*)
+                        queue_dist "${package%%=*}" || die "刷新后找不到 ${package%%=*} 的发行版候选包。" ;;
+                    docker-ce=*|docker-ce-cli=*|containerd.io=*|docker-compose-plugin=*|docker-buildx-plugin=*)
+                        queue_ce "${package%%=*}" || die "刷新后找不到 ${package%%=*} 的 Docker CE 候选包。" ;;
+                    *) DOCKER_PACKAGES+=("$package") ;;
+                esac
+            done
+            (( ${#DOCKER_PACKAGES[@]} > 0 )) || die "刷新后没有可验证的新增安装计划。"
+            packages=("${DOCKER_PACKAGES[@]}")
             continue
         fi
 
@@ -2519,28 +2545,48 @@ remove_temporary_docker_entries() {
             die "无法创建软件源过滤文件。"
         case "$file" in
             *.sources)
+                # Deb822 只处理 URIs 字段及其续行，混合段保留其他地址。
                 awk '
-                    BEGIN {
-                        RS=""
-                        ORS="\n\n"
+                    function flush(   i) {
+                        if (removed) {
+                            if (!length(keep)) { n=0; return }
+                            lines[first]="URIs: " keep
+                        }
+                        for (i=1; i<=n; i++)
+                            if (!removed || !continuation[i]) print lines[i]
+                        if (n) print ""
+                        n=0
                     }
+                    /^[[:space:]]*$/ {flush(); in_uri=removed=0; keep=""; next}
                     {
-                        if ($0 ~ /https?:\/\/download\.docker\.com\/linux\//)
-                            next
-                        print
+                        lines[++n]=$0
+                        continuation[n]=0
+                        if ($0 ~ /^[[:space:]]*#/) next
+                        text=$0
+                        if (tolower(text) ~ /^uris[[:space:]]*:/) {
+                            in_uri=1; first=n
+                            sub(/^[^:]*:/, "", text)
+                        } else if (in_uri && text ~ /^[[:space:]]/) {
+                            continuation[n]=1
+                        } else { in_uri=0; next }
+                        sub(/#.*/, "", text)
+                        total=split(text, urls, /[[:space:]]+/)
+                        for (i=1; i<=total; i++) {
+                            if (!length(urls[i])) continue
+                            if (tolower(urls[i]) ~ /^https?:\/\/download\.docker\.com\/linux\//)
+                                removed=1
+                            else keep=keep (keep=="" ? "" : " ") urls[i]
+                        }
                     }
+                    END {flush()}
                 ' "$file" > "$tmp" ||
                     die "无法处理临时 Docker 软件源。"
                 ;;
             *)
+                # 传统格式只匹配可选方括号之后的源地址，不检查行尾注释。
                 awk '
-                    /^[[:space:]]*deb(-src)?[[:space:]]+/ &&
-                    /https?:\/\/download\.docker\.com\/linux\// {
-                        next
-                    }
-                    {
-                        print
-                    }
+                    tolower($0) ~ /^[[:space:]]*deb(-src)?[[:space:]]+(\[[^]]*\][[:space:]]+)?https?:\/\/download\.docker\.com\/linux\// { next }
+                    { print }
                 ' "$file" > "$tmp" ||
                     die "无法处理临时 Docker 软件源。"
                 ;;
@@ -2706,7 +2752,7 @@ persist_root_file() {
 
 persist_apt_docker_repo() {
     local base key_source key_destination source_destination signed_by
-    local source_file targets
+    local source_file targets target wanted parts file
     source_file="$APT_TEMP_DIR/sources.list.d/install-deps-docker.list"
     [[ -s "$source_file" && -f "$source_file" && ! -L "$source_file" ]] || return 0
 
@@ -2720,10 +2766,14 @@ persist_apt_docker_repo() {
         warn "无法读取系统 APT 源，未写入 Docker 仓库配置。"
         return 0
     fi
-    if grep -Eiq '^https?://download\.docker\.com/linux/' <<< "$targets"; then
-        info "检测到系统已有 Docker 官方 APT 源，保留原配置。"
-        return 0
-    fi
+    # 二进制索引须同时匹配发行版、代号、stable 渠道和本机架构。
+    wanted="${base#https://}/dists/$OS_CODENAME/stable/binary-$ARCH/Packages"
+    while IFS= read -r target; do
+        if [[ "$target" == "https://$wanted" || "$target" == "http://$wanted" ]]; then
+            info "检测到系统已有 Docker 官方 APT 源，保留原配置。"
+            return 0
+        fi
+    done <<< "$targets"
 
     if [[ -s "$APT_TEMP_DIR/keyrings/docker.gpg" ]]; then
         key_source="$APT_TEMP_DIR/keyrings/docker.gpg"
@@ -2742,6 +2792,27 @@ persist_apt_docker_repo() {
         "$ARCH" "$signed_by" "$base" "$OS_CODENAME" \
         > "$WORK_DIR/docker-persist.list" ||
         die "无法生成 Docker 持久化 APT 源配置。"
+
+    # 旧版本的源可能仍占用原文件名。另存当前版本，不修改原文件。
+    if [[ -f "$source_destination" ]] && ! cmp -s -- "$WORK_DIR/docker-persist.list" "$source_destination"; then
+        source_destination="/etc/apt/sources.list.d/install-deps-docker-ce-$OS_CODENAME-$ARCH.list"
+    fi
+
+    # 同一仓库的其他架构或渠道可能指定了不同的 Signed-By。先让本机 APT 合并解析。
+    parts="$(mktemp -d "$WORK_DIR/apt-parts.XXXXXXXX")" || die "无法创建临时软件源目录。"
+    for file in /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources; do
+        [[ -f "$file" ]] || continue
+        ln -s -- "$file" "$parts/${file##*/}" || die "无法读取现有 APT 源配置。"
+    done
+    if [[ ! -e "$source_destination" && ! -L "$source_destination" ]]; then
+        cp -- "$WORK_DIR/docker-persist.list" "$parts/${source_destination##*/}" ||
+            die "无法准备 Docker APT 源。"
+        if ! apt-get indextargets --no-release-info -o "Dir::Etc::sourceparts=$parts" \
+            'Identifier: Packages' >/dev/null 2>>"$LOG_FILE"; then
+            warn "Docker APT 源与现有配置冲突，未写入新源，请核对 $OS_CODENAME / $ARCH 的仓库设置。"
+            return 0
+        fi
+    fi
 
     # 先检查两个目标，避免只写入一半配置。
     if [[ -e "$key_destination" || -L "$key_destination" ]]; then
@@ -2765,7 +2836,7 @@ rpm_docker_repo_enabled() {
     for file in /etc/yum.repos.d/*.repo; do
         [[ -f "$file" ]] || continue
         # 按仓库段匹配启用状态和 baseurl，忽略注释及 gpgkey 等其他字段。
-        if awk -v base="$DOCKER_RPM_BASE/" '
+        if awk -v base="$DOCKER_RPM_BASE/" -v ver="$OS_MAJOR" -v arch="$ARCH" '
             /^[[:space:]]*[#;]/ { next }
             /^[[:space:]]*\[[^]]+\]/ {
                 if (enabled && docker) found=1
@@ -2779,7 +2850,15 @@ rpm_docker_repo_enabled() {
                     enabled=(tolower($1) ~ /^(1|yes|true|on)$/)
                 } else if (tolower($0) ~ /^baseurl[[:space:]]*=/) {
                     sub(/^[^=]*=[[:space:]]*/, "")
-                    docker=(index($0,base)==1)
+                    # 兼容官方仓库的变量写法和已展开的固定路径。
+                    docker=0
+                    for (i=1; i<=NF && $i !~ /^[#;]/; i++) {
+                        url=$i
+                        gsub(/\$(\{releasever\}|releasever)/,ver,url)
+                        gsub(/\$(\{basearch\}|basearch|\{arch\}|arch)/,arch,url)
+                        sub(/\/+$/, "", url)
+                        if (url==base ver "/" arch "/stable") docker=1
+                    }
                 }
             }
             END { exit !(found || (enabled && docker)) }
@@ -2799,8 +2878,13 @@ persist_rpm_docker_repo() {
         return 0
     fi
 
+    local repo_id=deps-docker-ce-stable
+    if [[ -f "$source_destination" ]]; then
+        source_destination="/etc/yum.repos.d/install-deps-docker-ce-$OS_MAJOR-$ARCH.repo"
+        repo_id="deps-docker-ce-stable-$OS_MAJOR-$ARCH"
+    fi
     cat > "$WORK_DIR/docker-persist.repo" <<EOF
-[deps-docker-ce-stable]
+[$repo_id]
 name=Docker CE Stable - $ARCH
 baseurl=$DOCKER_RPM_BASE/$OS_MAJOR/$ARCH/stable
 enabled=1
