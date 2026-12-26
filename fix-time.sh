@@ -308,7 +308,8 @@ def rows(text, width):
             continue
         row = ""
         used = 0
-        for phrase in re.split(r"(?<=[，。！？；])", raw):
+        # Python 3.6 不支持用零宽模式 split，直接匹配带标点的分句。
+        for phrase in re.findall(r"[^，。！？；]*[，。！？；]|[^，。！？；]+$", raw):
             # 优先在分句处换行，标点随前一个字显示。
             if row and used + cells(phrase) > width and used >= width // 3:
                 yield row.rstrip()
@@ -1835,10 +1836,24 @@ def chrony_synced(deadline=None):
         if sources.returncode != 0:
             return False
 
-        return any(
+        if not any(
             re.match(r"^\s*[\^=#]\*", row)
             for row in sources.stdout.splitlines()
-        )
+        ):
+            return False
+
+        # chronyd -x 只跟踪参考源，不调整系统钟，交由 timedatectl 判断。
+        # 读取展开后的实际启动参数，避免把正常渐进校时误判为未同步。
+        for unit in CHRONY_UNITS:
+            result = systemctl(
+                "show", "-p", "MainPID", unit,
+                check=False, timeout=probe_timeout(5, deadline),
+            )
+            match = re.search(r"^MainPID=([1-9][0-9]*)$", result.stdout, re.MULTILINE)
+            if match:
+                args = Path("/proc/{}/cmdline".format(match.group(1))).read_bytes()
+                return b"-x" not in args.split(b"\0")[1:]
+        return False
 
     except (AppError, OSError, ValueError):
         return False
@@ -2183,6 +2198,9 @@ def request_time(name, url):
         "Pragma: no-cache",
         "-A",
         "fix-time/3.0.0",
+        "-w",
+        "\n%{time_namelookup} %{time_connect} %{time_pretransfer} "
+        "%{time_starttransfer} %{time_total}",
         url,
         check=False,
         timeout=HTTP_TIMEOUT + 4,
@@ -2204,7 +2222,9 @@ def request_time(name, url):
             "响应耗时过长"
         )
 
-    raw = result.stdout.replace("\r\n", "\n")
+    raw, _, timing = result.stdout.rpartition("\n")
+    dns, connected, ready, first_byte, total = map(float, timing.split())
+    raw = raw.replace("\r\n", "\n")
 
     blocks = [
         block.strip()
@@ -2303,11 +2323,10 @@ def request_time(name, url):
     if format_datetime(parsed, usegmt=True).lower() != value.lower():
         raise ValueError("时间响应头中的日期或星期不一致")
 
-    estimate = (
-        parsed.timestamp()
-        + 0.5
-        + duration / 2
-    )
+    # Date 取秒中点。用 TCP 建连和 HTTP 首字节耗时中较短者估算往返，
+    # 避免计入 DNS、TLS 或长时间的服务端等待，再补上首字节后的接收耗时。
+    rtt = max(0.0, min(connected - dns, first_byte - ready))
+    estimate = parsed.timestamp() + 0.5 + rtt / 2 + max(0.0, total - first_byte)
 
     return {
         "name": name,
