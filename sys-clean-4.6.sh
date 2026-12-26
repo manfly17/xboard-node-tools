@@ -2811,12 +2811,12 @@ manage_unit() (
         else
             [[ "$schedule_value" =~ ^[A-Za-z0-9*:\ -]+$ && "$persistent" == true ]] || return 1
             if grep -Eq '^[[:space:]]*calendar[[:space:]]' <<< "$analyze_help"; then
-                systemd-analyze calendar "$schedule_value" >/dev/null || return 1
+                env -u TZ systemd-analyze calendar "$schedule_value" >/dev/null || return 1
             else
                 verify_units=1
             fi
             if [[ "$schedule_value" =~ ^[0-9]{4}- ]]; then
-                if ! epoch="$(date -d "$schedule_value" +%s 2>/dev/null)" || ! now="$(date +%s)" || (( epoch <= now )); then
+                if ! epoch="$(env -u TZ date -d "$schedule_value" +%s 2>/dev/null)" || ! now="$(date +%s)" || (( epoch <= now )); then
                     warn "日期无效或指定时间已过，已取消。"
                     return 1
                 fi
@@ -3023,11 +3023,12 @@ schedule_create() {
                 warn "请按 YYYY-MM-DD HH:MM 格式输入。"
                 return 0
             fi
-            if ! target_epoch="$(date -d "$value" +%s 2>/dev/null)"; then
+            # 与 systemd 的 OnCalendar 一致，按系统时区校验，不继承终端的 TZ。
+            if ! target_epoch="$(env -u TZ date -d "$value" +%s 2>/dev/null)"; then
                 warn "无法识别该日期，请检查年月日时分。"
                 return 0
             fi
-            if [[ "$(date -d "@$target_epoch" '+%Y-%m-%d %H:%M' 2>/dev/null)" != "$value" ]]; then
+            if [[ "$(env -u TZ date -d "@$target_epoch" '+%Y-%m-%d %H:%M' 2>/dev/null)" != "$value" ]]; then
                 warn "日期或时间无效，请检查年月日时分。"
                 return 0
             fi
@@ -3126,7 +3127,7 @@ schedule_create() {
     ui_profile "$SCHEDULE_PROFILE"
     local zone
     zone="$(timeout -k 2 10 timedatectl show -p Timezone 2>/dev/null | sed -n 's/^Timezone=//p')" || zone=""
-    ui_field "系统时区" "${zone:-$(date +%Z)}"
+    ui_field "系统时区" "${zone:-$(env -u TZ date +%Z)}"
     if [[ "$SCHEDULE_PROFILE" == deep || "$SCHEDULE_PROFILE" == deep-docker ]]; then
         warn "每次执行都会清空指定活动日志和登录记录。"
         warn "逐项扫描的轮转日志、归档、临时文件和崩溃报告不按固定天数筛选；系统临时文件仍按本机规则处理。"
