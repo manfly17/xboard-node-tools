@@ -89,6 +89,7 @@ SOURCE_MODE="未使用"
 APT_READY=0
 APT_UPDATED=0
 APT_DEBIAN11_ARCHIVE_PENDING=0
+APT_DEBIAN11_ARCHIVE_TARGETS=""
 APT_DOCKER_READY=0
 APT_TEMP_DIR=""
 APT_GUARD_DIR=""
@@ -108,6 +109,7 @@ DOCKER_FRESH=0
 DOCKER_STARTED=0
 DOCKER_AVAILABLE=0
 DOCKER_RUNNING=0
+DOCKER_SOCKET_IDLE=0
 DOCKER_CLIENT_VERSION=""
 DOCKER_SERVER_VERSION=""
 
@@ -1128,12 +1130,13 @@ apt_update() {
             if (( APT_DEBIAN11_ARCHIVE_PENDING )); then
                 APT_DEBIAN11_ARCHIVE_PENDING=0
                 persist_debian11_archive_sources || :
+                APT_DEBIAN11_ARCHIVE_TARGETS=""
             fi
             return 0
         fi
 
         if (( attempt == 1 )) &&
-            grep -Eiq '404 Not Found|Failed to fetch .*404' "$output"; then
+            grep -Eiq '404[[:space:]]+Not Found|Failed to fetch .*404' "$output"; then
             saved="$WORK_DIR/apt-update.last"
             cp -- "$output" "$saved" ||
                 die "无法保存 APT 索引 404 诊断信息。"
@@ -1225,8 +1228,8 @@ persist_debian11_archive_sources() {
     local result count
     [[ "$OS_ID" == debian && "$OS_MAJOR" == 11 ]] || return 0
     result="$(
-        python3 -Es <<'PYAPTARCHIVE'
-import os, re, stat, tempfile
+        python3 -Es - "$APT_DEBIAN11_ARCHIVE_TARGETS" <<'PYAPTARCHIVE'
+import json, os, re, stat, sys, tempfile
 apt_root = "/etc/apt"
 parts = os.path.join(apt_root, "sources.list.d")
 
@@ -1236,10 +1239,8 @@ def safe_dir(path):
         raise RuntimeError("unsafe directory: " + path)
 safe_dir(apt_root)
 if os.path.isdir(parts): safe_dir(parts)
-replacements = {
-    "http://deb.debian.org/debian-security", "https://deb.debian.org/debian-security",
-    "http://security.debian.org/debian-security", "https://security.debian.org/debian-security",
-}
+# 仅写回本次临时回退实际修改过的文件和原地址。
+targets = json.loads(sys.argv[1])
 
 def set_option(options):
     body = options.strip()
@@ -1284,15 +1285,23 @@ def rewrite_sources(data):
         nonlocal changed
         if not block: return []
         vals,spans=fields(block)
-        if vals.get("suites") != ["bullseye-security"] or not any(u.rstrip("/") in replacements for u in vals.get("uris", [])):
+        if " ".join(vals.get("enabled", [])).lower() in ("no", "false", "0", "off"): return block
+        if "bullseye-security" not in vals.get("suites", []) or not any(u.rstrip("/") in replacements for u in vals.get("uris", [])):
             return block
+        remaining=[s for s in vals["suites"] if s!="bullseye-security"]
+        untouched=[]
+        if remaining:
+            ss,se=spans["suites"]
+            untouched=[""]+block[:ss]+["Suites: "+" ".join(remaining)]+block[se:]
+            block[ss:se]=["Suites: bullseye-security"]
+            vals,spans=fields(block)
         us,ue=spans.get("uris",(-1,-1)); cs,ce=spans.get("check-valid-until",(-1,-1))
-        newuris=["https://archive.debian.org/debian-security" if u.rstrip("/") in replacements else u for u in vals["uris"]]
+        other=[u for u in vals["uris"] if u.rstrip("/") not in replacements]
         result=[]
         for idx,line in enumerate(block):
             if idx==us:
                 m=re.match(r"^(\s*URIs\s*:\s*)",line,re.I)
-                result.append(((m.group(1).rstrip() + " ") if m else "URIs: ")+" ".join(newuris))
+                result.append(((m.group(1).rstrip() + " ") if m else "URIs: ")+"https://archive.debian.org/debian-security")
                 continue
             if us>=0 and us<idx<ue: continue
             if cs>=0 and idx==cs:
@@ -1300,8 +1309,10 @@ def rewrite_sources(data):
             if cs>=0 and cs<idx<ce: continue
             result.append(line)
         if cs<0: result.append("Check-Valid-Until: no")
+        if other:
+            result+=[""]+block[:us]+["URIs: "+" ".join(other)]+block[ue:]
         changed=True
-        return result
+        return result+untouched
     for line in lines:
         if not line.strip():
             out.extend(flush(stanza)); stanza=[]; out.append(line)
@@ -1314,6 +1325,8 @@ paths=[os.path.join(apt_root,"sources.list")]
 if os.path.isdir(parts): paths += [os.path.join(parts,n) for n in sorted(os.listdir(parts)) if n.endswith((".list",".sources"))]
 updates=[]
 for path in paths:
+    replacements=targets.get(os.path.relpath(path,apt_root), [])
+    if not replacements: continue
     if not os.path.lexists(path) or os.path.islink(path) or not os.path.isfile(path): continue
     st=os.stat(path,follow_symlinks=False)
     if st.st_uid!=0 or st.st_mode & 0o022: raise RuntimeError("unsafe source file: "+path)
@@ -1370,7 +1383,7 @@ PYAPTARCHIVE
 
 # 索引刷新或软件包下载遇到 HTTP 404 时先切换临时源，索引刷新成功后再写回。
 apt_recover_404() {
-    local output="$1" changed=0 archive_changed=0 failed_urls=""
+    local output="$1" changed=0 archive_changed=0 failed_urls="" targets='{}'
     APT_UPDATED=0
     if ! command_exists python3; then
         info "缺少 Python 3，无法核对 404 对应的仓库地址；不自动改写软件源，仅刷新原仓库元数据。"
@@ -1386,15 +1399,19 @@ def official(url):
     return False
 found=set()
 for i,line in enumerate(lines):
-    m=re.match(r"^\s*Err:\d+\s+(\S+)",line)
+    m=re.match(r"^\s*Err:\d+\s+(\S+)(?:[ \t]+(\S+))?",line)
     if m:
         url=m.group(1).rstrip(" ,:")
-        block=line
+        block=line[m.end(1):]
         for following in lines[i+1:i+5]:
-            if re.match(r"^\s*(?:Err|Hit|Get|Ign):\d+\s+",following): break
+            if re.match(r"^\s*(?:(?:Err|Hit|Get|Ign):\d+\s+|[EWN]:)",following): break
             block+=following
-        if official(url) and re.search(r"\b404\b|404\s+Not Found",block,re.I): found.add(url)
-    if re.search(r"\b404\b",line,re.I):
+        if official(url) and re.search(r"\b404\b",block):
+            suite=(m.group(2) or "").split("/")[0]
+            if url.rstrip("/").endswith("/debian-security") and re.match(r"^[a-z][a-z0-9-]*$",suite):
+                url=url.rstrip("/")+"/dists/"+suite
+            found.add(url)
+    elif re.search(r"\b404\b",line,re.I) and not re.match(r"^\s*(Hit|Get|Ign):\d+",line):
         for url in re.findall(r"https?://[^\s'\"]+",line):
             url=url.rstrip(" ,:)]")
             if official(url): found.add(url)
@@ -1405,9 +1422,11 @@ PYAPT404CHECK
         info "未确认是受支持的官方仓库地址 404，不自动改写软件源；仅刷新当前索引。"
         return 0
     fi
-    changed="$(python3 -Es - "$APT_TEMP_DIR" "$OS_ID" "$OS_MAJOR" "$failed_urls" <<'PYAPT404'
-import os,re,sys
+    if (( APT_DEBIAN11_ARCHIVE_PENDING )); then targets="$APT_DEBIAN11_ARCHIVE_TARGETS"; fi
+    changed="$(python3 -Es - "$APT_TEMP_DIR" "$OS_ID" "$OS_MAJOR" "$failed_urls" "$targets" <<'PYAPT404'
+import json,os,re,sys
 root,os_id,os_major,raw_failed=sys.argv[1:5]
+targets=json.loads(sys.argv[5])
 failed=[x.strip().rstrip("/") for x in raw_failed.splitlines() if x.strip()]
 changed=archive_changed=0
 
@@ -1415,11 +1434,17 @@ def affected(uri):
     u=uri.rstrip("/")
     return any(f==u or f.startswith(u+"/") for f in failed)
 
-def rewrite_uri(uri):
+def rewrite_uri(uri,suites,path):
     if not affected(uri): return uri,False
     clean=uri.rstrip("/")
     if os_id=="debian":
         if os_major=="11" and clean in ("http://deb.debian.org/debian-security","https://deb.debian.org/debian-security","http://security.debian.org/debian-security","https://security.debian.org/debian-security"):
+            if "bullseye-security" not in suites: return uri,False
+            indexes=[f for f in failed if f.startswith(clean+"/dists/")]
+            if indexes and not any(f.split("/dists/",1)[1].split("/")[0]=="bullseye-security" for f in indexes):
+                return uri,False
+            urls=targets.setdefault(os.path.relpath(path,root),[])
+            if clean not in urls: urls.append(clean)
             return "https://archive.debian.org/debian-security",True
         mapping={
           "http://deb.debian.org/debian":"https://cloudfront.debian.net/debian",
@@ -1453,7 +1478,7 @@ def rewrite_list(path):
         body=line[:-len(ending)] if ending else line
         m=re.match(r"^(\s*deb(?:-src)?\s+)(\[[^]]*\]\s+)?(\S+)(\s+)(\S+)(.*)$",body)
         if not m: out.append(line); continue
-        new_uri,is_arch=rewrite_uri(m.group(3))
+        new_uri,is_arch=rewrite_uri(m.group(3),[m.group(5)],path)
         if new_uri==m.group(3): out.append(line); continue
         opts=(m.group(2) or "").strip()
         if is_arch: opts=set_validity(opts)
@@ -1483,11 +1508,22 @@ def rewrite_sources(path):
     for bi in range(0,len(blocks),2):
         lines=blocks[bi].splitlines(); vals,spans=parse_fields(lines)
         if not vals.get("uris"): continue
-        new_uris=[]; stanza_changed=False; stanza_arch=0
+        if " ".join(vals.get("enabled", [])).lower() in ("no", "false", "0", "off"): continue
+        new_uris=[]; other=[]; stanza_changed=False; stanza_arch=0
         for uri in vals["uris"]:
-            new,is_arch=rewrite_uri(uri); new_uris.append(new)
+            new,is_arch=rewrite_uri(uri,vals.get("suites",[]),path); new_uris.append(new)
+            if not is_arch: other.append(new)
             if new!=uri: stanza_changed=True; stanza_arch+=int(is_arch)
         if not stanza_changed: continue
+        untouched=[]
+        if stanza_arch:
+            new_uris=["https://archive.debian.org/debian-security"]
+            remaining=[s for s in vals["suites"] if s!="bullseye-security"]
+            if remaining:
+                ss,se=spans["suites"]
+                untouched=[""]+lines[:ss]+["Suites: "+" ".join(remaining)]+lines[se:]
+                lines[ss:se]=["Suites: bullseye-security"]
+                vals,spans=parse_fields(lines)
         us,ue=spans.get("uris",(-1,-1)); cs,ce=spans.get("check-valid-until",(-1,-1))
         out=[]
         for idx,line in enumerate(lines):
@@ -1495,12 +1531,14 @@ def rewrite_sources(path):
                 m=re.match(r"^(\s*URIs\s*:\s*)",line,re.I)
                 out.append(((m.group(1).rstrip() + " ") if m else "URIs: ")+" ".join(new_uris)); continue
             if us>=0 and us<idx<ue: continue
-            if stanza_arch and vals.get("suites")==["bullseye-security"] and cs>=0 and idx==cs:
+            if stanza_arch and cs>=0 and idx==cs:
                 out.append("Check-Valid-Until: no"); continue
-            if stanza_arch and vals.get("suites")==["bullseye-security"] and cs>=0 and cs<idx<ce: continue
+            if stanza_arch and cs>=0 and cs<idx<ce: continue
             out.append(line)
-        if stanza_arch and vals.get("suites")==["bullseye-security"] and cs<0: out.append("Check-Valid-Until: no")
-        blocks[bi]="\n".join(out); local+=1; arch+=stanza_arch
+        if stanza_arch and cs<0: out.append("Check-Valid-Until: no")
+        if stanza_arch and other:
+            out+=[""]+lines[:us]+["URIs: "+" ".join(other)]+lines[ue:]
+        blocks[bi]="\n".join(out+untouched); local+=1; arch+=stanza_arch
     if local:
         with open(path,"w",encoding="utf-8",newline="") as f: f.write("".join(blocks))
         changed+=local; archive_changed+=arch
@@ -1515,20 +1553,21 @@ if os.path.isdir(parts) and not os.path.islink(parts):
         if os.path.islink(p) or not os.path.isfile(p): continue
         if name.endswith(".list"): rewrite_list(p)
         elif name.endswith(".sources"): rewrite_sources(p)
-print("%d %d"%(changed,archive_changed))
+print(changed,archive_changed,json.dumps(targets,separators=(",",":")))
 PYAPT404
     )" || die "无法处理 APT 官方备用源配置。"
-    read -r changed archive_changed <<< "$changed"
+    read -r changed archive_changed targets <<< "$changed"
     [[ "$changed" =~ ^[0-9]+$ && "$archive_changed" =~ ^[0-9]+$ ]] || die "无法确认 APT 备用源变更结果。"
     if (( changed > 0 )); then
         find "$APT_TEMP_DIR/lists" -mindepth 1 -maxdepth 1 ! -name partial -exec rm -rf -- {} + || die "无法清理切换源前的临时 APT 索引。"
         rm -f -- "$APT_TEMP_DIR/pkgcache.bin" "$APT_TEMP_DIR/srcpkgcache.bin"
         case "$OS_ID:$OS_MAJOR" in
-            debian:11) SOURCE_MODE="Debian 官方归档（404 自动回退）" ;;
             debian:*) SOURCE_MODE="Debian 官方备用镜像（404 自动回退）" ;;
             ubuntu:*) SOURCE_MODE="Ubuntu 官方备用入口（404 自动回退）" ;;
         esac
         if [[ "$OS_ID:$OS_MAJOR" == debian:11 ]] && (( archive_changed > 0 )) && (( !ARCHIVE )); then
+            SOURCE_MODE="Debian 官方归档（404 自动回退）"
+            APT_DEBIAN11_ARCHIVE_TARGETS="$targets"
             APT_DEBIAN11_ARCHIVE_PENDING=1
         else
             warn "检测到软件包下载 404，已在临时 APT 配置中仅切换对应的官方源；系统原软件源未修改。"
@@ -1605,11 +1644,13 @@ apt_install_safe() {
 
         # 仅对 APT 明确报告的归档文件 404 重试；不把签名、TLS、DNS、
         # 依赖冲突、dpkg 配置失败等错误降级为换源重试。
-        if (( attempt == 1 )) &&
-            grep -Eiq 'Failed to fetch .*404|404 Not Found' "$output" &&
+        if (( rc < 128 )) &&
             grep -Eiq 'Unable to fetch some archives|Failed to fetch' "$output" &&
-            ! grep -Eiq '(^|[[:space:]])dpkg:|Setting up |Unpacking ' "$output"; then
+            ! grep -Eiq '(^|[[:space:]])dpkg:|Preparing to unpack |Setting up |Unpacking ' "$output"; then
             IN_TRANSACTION=0
+        fi
+        if (( attempt == 1 && !IN_TRANSACTION )) &&
+            grep -Eiq 'Failed to fetch .*404|404[[:space:]]+Not Found' "$output"; then
             cp -- "$output" "$WORK_DIR/apt-install.last" ||
                 die "无法保存 APT 404 诊断信息。"
             rm -f -- "$output"
@@ -2673,6 +2714,9 @@ persist_apt_docker_repo() {
     # 直接查询系统 APT 启用的二进制源，不使用本次安装的临时源。
     if ! targets="$(apt-get indextargets --no-release-info --format '$(URI)' \
         'Identifier: Packages' 2>>"$LOG_FILE")"; then
+        if (( OPTIONAL )); then
+            die "已补装 Buildx，但无法读取系统 APT 源，未写入 Docker 仓库配置。"
+        fi
         warn "无法读取系统 APT 源，未写入 Docker 仓库配置。"
         return 0
     fi
@@ -2716,13 +2760,41 @@ persist_apt_docker_repo() {
     ok "Docker CE 官方 APT 仓库和已验证公钥已持久化。"
 }
 
+rpm_docker_repo_enabled() {
+    local file
+    for file in /etc/yum.repos.d/*.repo; do
+        [[ -f "$file" ]] || continue
+        # 按仓库段匹配启用状态和 baseurl，忽略注释及 gpgkey 等其他字段。
+        if awk -v base="$DOCKER_RPM_BASE/" '
+            /^[[:space:]]*[#;]/ { next }
+            /^[[:space:]]*\[[^]]+\]/ {
+                if (enabled && docker) found=1
+                section=1; enabled=1; docker=0; next
+            }
+            section {
+                sub(/^[[:space:]]+/, "")
+                sub(/[[:space:]]+$/, "")
+                if (tolower($0) ~ /^enabled[[:space:]]*=/) {
+                    sub(/^[^=]*=[[:space:]]*/, "")
+                    enabled=(tolower($1) ~ /^(1|yes|true|on)$/)
+                } else if (tolower($0) ~ /^baseurl[[:space:]]*=/) {
+                    sub(/^[^=]*=[[:space:]]*/, "")
+                    docker=(index($0,base)==1)
+                }
+            }
+            END { exit !(found || (enabled && docker)) }
+        ' "$file"; then return 0; fi
+    done
+    return 1
+}
+
 persist_rpm_docker_repo() {
     local key_source="$WORK_DIR/docker-rpm.asc"
     local key_destination="/etc/pki/rpm-gpg/RPM-GPG-KEY-install-deps-docker-ce"
     local source_destination="/etc/yum.repos.d/install-deps-docker-ce.repo"
 
     [[ -s "$key_source" && -s "$RPM_REPO_DIR/install-deps-docker.repo" ]] || return 0
-    if grep -RqsF "$DOCKER_RPM_BASE/" /etc/yum.repos.d 2>/dev/null; then
+    if rpm_docker_repo_enabled; then
         info "检测到系统已有 Docker 官方 RPM 源，保留原配置。"
         return 0
     fi
@@ -2983,6 +3055,13 @@ wait_for_docker() {
 }
 
 ensure_docker_service() {
+    # 在仅检查模式下，连接仍由 systemd 监听的套接字会唤醒已停止的服务。
+    if (( CHECK_ONLY )) && is_systemd &&
+        timeout -k 2 10 systemctl is-active --quiet docker.socket >/dev/null 2>&1 &&
+        ! timeout -k 2 10 systemctl is-active --quiet docker.service >/dev/null 2>&1; then
+        DOCKER_SOCKET_IDLE=1
+        return 1
+    fi
     if docker_ready; then
         DOCKER_RUNNING=1
         return 0
@@ -3227,6 +3306,10 @@ install_compose() {
 }
 
 check_plugins() {
+    if (( DOCKER_SOCKET_IDLE )); then
+        ui_line '33' 跳过 "Docker 服务未运行，已跳过插件检查以免触发启动。"
+        return 0
+    fi
     if (( !DOCKER_AVAILABLE )); then
         ui_line '33' 跳过 "Docker 客户端不可用，未检查插件。"
         return 0
@@ -3282,7 +3365,9 @@ finish_optional() {
     if [[ -n "$APT_TEMP_DIR" && "$APT_TEMP_DIR" != "$previous_apt_dir" ]]; then
         rm -rf --one-file-system -- "$APT_TEMP_DIR" || exit 1
     fi
-    if (( rc >= 128 || IN_TRANSACTION )) || [[ -e "$WORK_DIR/rpm-plan.commit" ]]; then
+    # 安装结束后，写入仓库或保存结果失败也必须传回主进程。
+    if (( rc >= 128 || IN_TRANSACTION || (rc != 0 && INSTALL_COUNT > previous_install_count) )) ||
+        [[ -e "$WORK_DIR/rpm-plan.commit" ]]; then
         printf 'failed\n' > "$WORK_DIR/buildx-status" || exit 1
     elif (( rc != 0 )); then
         printf 'skipped\n' > "$WORK_DIR/buildx-status" || exit 1
@@ -3294,6 +3379,7 @@ finish_optional() {
 
 try_buildx() {
     local previous_apt_dir="$APT_TEMP_DIR" count source status rpm_count
+    local previous_install_count="$INSTALL_COUNT"
     detect_docker_source
     if [[ "$DOCKER_SOURCE" == unknown ]]; then
         info "Docker 安装渠道未知，已跳过 Buildx 自动安装。"
