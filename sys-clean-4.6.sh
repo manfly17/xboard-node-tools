@@ -2382,6 +2382,17 @@ docker_scheduled_cleanup() {
 # 系统信息
 # ==================================================
 
+# 只读页面不连接仍在监听的 docker.socket，以免唤醒已停止的服务。
+check_docker_readonly() {
+    if has_systemd &&
+       timeout -k 2 10 systemctl is-active --quiet docker.socket >/dev/null 2>&1 &&
+       ! timeout -k 2 10 systemctl is-active --quiet docker.service >/dev/null 2>&1; then
+        ui_field "Docker" "服务未确认运行，跳过只读查询" 33
+        return 1
+    fi
+    check_docker
+}
+
 # 概览只读取常用目录，按 D 后才扫描根分区和大文件。
 ui_resource_usage() {
     local disk total used available pct color=32 memory swap amounts
@@ -2514,7 +2525,7 @@ show_usage_details() {
     show_top_files /var/log 5
     show_top_files /var/tmp 5
 
-    if [[ "$1" == 1 ]] && check_docker; then
+    if [[ "$1" == 1 ]] && check_docker_readonly; then
         ui_docker_list "镜像" image ls --format '  {{.Repository}}:{{.Tag}}    {{.Size}}'
         ui_docker_list "容器" ps -a --size --format '  {{.Names}}    {{.Status}}    {{.Size}}'
         ui_docker_list "数据卷" volume ls --format '  {{.Name}}    {{.Driver}}'
@@ -2554,7 +2565,7 @@ show_system_info() {
     printf '\n'
     if ! command -v docker >/dev/null 2>&1; then
         ui_field "Docker" "未安装"
-    elif check_docker; then
+    elif check_docker_readonly; then
         docker_ready=1
         ui_docker_usage
     fi
@@ -3349,7 +3360,7 @@ schedule_choose_log_task() {
     local kind="$1" file base id stamp display_time status timer_file plan profile interval_value
     local -a ids=()
     local -A dates=() statuses=() plans=() profiles=()
-    local choice found=0
+    local choice
     [[ "$kind" == summary || "$kind" == detail ]] || return 1
     if [[ -e "$SCHEDULE_LOG_DIR" || -L "$SCHEDULE_LOG_DIR" ]]; then
         ensure_schedule_log_dir read || return 1
@@ -3407,8 +3418,7 @@ schedule_choose_log_task() {
                 [[ "$id" =~ ^(manual|[0-9]{14}x{0,32})$ ]] || continue
                 validate_schedule_log_file "$file" || continue
                 grep -q '^定时清理执行记录$' "$file" 2>/dev/null || continue
-                found=0; for base in "${ids[@]}"; do [[ "$base" == "$id" ]] && found=1; done
-                (( found )) && continue
+                [[ -n "${statuses[$id]:-}" ]] && continue
                 ids+=("$id"); statuses["$id"]="$([[ "$id" == manual ]] && echo 手动记录 || echo 任务已删除)"
                 plans["$id"]="不可用（任务已删除或手动执行）"; profiles["$id"]="日志中记录"
                 stamp="$(stat -c %Y -- "$file" 2>/dev/null || echo 0)"
@@ -3420,8 +3430,7 @@ schedule_choose_log_task() {
                 base="${file##*/}"; id="${base%.detail.log}"
                 [[ "$id" =~ ^(manual|[0-9]{14}x{0,32})$ ]] || continue
                 validate_schedule_log_file "$file" || continue
-                found=0; for base in "${ids[@]}"; do [[ "$base" == "$id" ]] && found=1; done
-                (( found )) && continue
+                [[ -n "${statuses[$id]:-}" ]] && continue
                 ids+=("$id"); statuses["$id"]="$([[ "$id" == manual ]] && echo 手动记录 || echo 任务已删除)"
                 plans["$id"]="不可用（任务已删除或手动执行）"; profiles["$id"]="日志中记录"
                 stamp="$(stat -c %Y -- "$file" 2>/dev/null || echo 0)"
