@@ -94,6 +94,7 @@ import json
 import time
 import stat
 import fcntl
+import getopt
 import signal
 import shutil
 import hashlib
@@ -1852,10 +1853,13 @@ def chrony_synced(deadline=None):
             match = re.search(r"^MainPID=([1-9][0-9]*)$", result.stdout, re.MULTILINE)
             if match:
                 args = Path("/proc/{}/cmdline".format(match.group(1))).read_bytes()
-                return b"-x" not in args.split(b"\0")[1:]
+                # 按 chronyd 的短选项解析 -nx、-dx 等组合，也要跳过 -f 等选项的参数。
+                argv = [os.fsdecode(arg) for arg in args.rstrip(b"\0").split(b"\0")[1:]]
+                opts, _ = getopt.gnu_getopt(argv, "46df:F:hl:L:mnN:pP:qQrRst:u:Uvx")
+                return not any(opt == "-x" for opt, _ in opts)
         return False
 
-    except (AppError, OSError, ValueError):
+    except (AppError, OSError, ValueError, getopt.GetoptError):
         return False
 
 
