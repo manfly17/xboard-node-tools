@@ -3399,7 +3399,7 @@ schedule_choose_log_task() {
     done
 
     # 兼容保留日志的已删除任务及手动执行记录；无法恢复的计划和类型明确标注。
-    if (( ${#ids[@]} == 0 )) && [[ -d "$SCHEDULE_LOG_DIR" ]]; then
+    if [[ -d "$SCHEDULE_LOG_DIR" ]]; then
         if [[ "$kind" == summary ]]; then
             for file in "$SCHEDULE_LOG_DIR"/*.log; do
                 [[ -f "$file" && "$file" != *.detail.log ]] || continue
