@@ -3950,11 +3950,12 @@ def show_help():
         "bash fix-time.sh Asia/Shanghai --install",
         "bash fix-time.sh Asia/Tokyo --once",
     ):
-        if cells(command) <= panel_width():
+        parts = command.split(" ", 2)
+        if len(parts) < 3 or cells(command) <= panel_width():
             out("  " + command)
         else:
             out("  bash fix-time.sh \\")
-            out("    " + command.split(" ", 2)[2])
+            out("    " + parts[2])
     out()
     out("  {}禁用颜色{}".format(BOLD, RESET))
     out("  NO_COLOR=1 bash fix-time.sh")
