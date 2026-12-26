@@ -88,6 +88,7 @@ SOURCE_MODE="未使用"
 
 APT_READY=0
 APT_UPDATED=0
+APT_DEBIAN11_ARCHIVE_PENDING=0
 APT_DOCKER_READY=0
 APT_TEMP_DIR=""
 APT_GUARD_DIR=""
@@ -1124,6 +1125,10 @@ apt_update() {
             rm -f -- "$output"
             APT_UPDATED=1
             ok "软件包索引已更新。"
+            if (( APT_DEBIAN11_ARCHIVE_PENDING )); then
+                APT_DEBIAN11_ARCHIVE_PENDING=0
+                persist_debian11_archive_sources || :
+            fi
             return 0
         fi
 
@@ -1363,7 +1368,7 @@ PYAPTARCHIVE
     return 0
 }
 
-# 仅在软件包下载阶段确认 HTTP 404 时恢复；不处理签名、TLS、DNS 或事务错误。
+# 索引刷新或软件包下载遇到 HTTP 404 时先切换临时源，索引刷新成功后再写回。
 apt_recover_404() {
     local output="$1" changed=0 archive_changed=0 failed_urls=""
     APT_UPDATED=0
@@ -1524,7 +1529,7 @@ PYAPT404
             ubuntu:*) SOURCE_MODE="Ubuntu 官方备用入口（404 自动回退）" ;;
         esac
         if [[ "$OS_ID:$OS_MAJOR" == debian:11 ]] && (( archive_changed > 0 )) && (( !ARCHIVE )); then
-            persist_debian11_archive_sources || :
+            APT_DEBIAN11_ARCHIVE_PENDING=1
         else
             warn "检测到软件包下载 404，已在临时 APT 配置中仅切换对应的官方源；系统原软件源未修改。"
         fi
@@ -2660,14 +2665,18 @@ persist_root_file() {
 
 persist_apt_docker_repo() {
     local base key_source key_destination source_destination signed_by
-    local source_file
+    local source_file targets
     source_file="$APT_TEMP_DIR/sources.list.d/install-deps-docker.list"
     [[ -s "$source_file" && -f "$source_file" && ! -L "$source_file" ]] || return 0
 
     base="https://download.docker.com/linux/$OS_ID"
-    # 用户已有 Docker 官方源时保留其原配置，避免重复仓库条目。
-    if grep -RqsE '^[[:space:]]*(deb[[:space:]]|URIs[[:space:]]*:).*download\.docker\.com/linux/' \
-        /etc/apt/sources.list /etc/apt/sources.list.d 2>/dev/null; then
+    # 直接查询系统 APT 启用的二进制源，不使用本次安装的临时源。
+    if ! targets="$(apt-get indextargets --no-release-info --format '$(URI)' \
+        'Identifier: Packages' 2>>"$LOG_FILE")"; then
+        warn "无法读取系统 APT 源，未写入 Docker 仓库配置。"
+        return 0
+    fi
+    if grep -Eiq '^https?://download\.docker\.com/linux/' <<< "$targets"; then
         info "检测到系统已有 Docker 官方 APT 源，保留原配置。"
         return 0
     fi
