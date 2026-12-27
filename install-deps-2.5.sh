@@ -91,6 +91,7 @@ APT_UPDATED=0
 APT_DEBIAN11_ARCHIVE_PENDING=0
 APT_DEBIAN11_ARCHIVE_TARGETS=""
 APT_DOCKER_READY=0
+APT_DOCKER_SOURCE_WARNING=""
 APT_TEMP_DIR=""
 APT_GUARD_DIR=""
 
@@ -304,6 +305,15 @@ warn() {
     WARNING_COUNT=$((WARNING_COUNT + 1))
     ui_line '1;33' 警告 "$*" >&2
 }
+# 补装 Buildx 时由主进程显示并统计写回软件源的警告，避免详细模式重复输出。
+warn_repo_write() {
+    if (( OPTIONAL )); then
+        printf '%s\n' "$*" >> "$WORK_DIR/buildx-repo-warnings" ||
+            die "无法记录 Buildx 软件源警告。"
+    else
+        warn "$@"
+    fi
+}
 die() {
     err "$*"
     exit 1
@@ -406,7 +416,7 @@ cleanup() {
     set +e
 
     # 失败时允许用户在退出前查看完整日志；成功时不询问，直接删除。
-    if (( rc != 0 )) && [[ -n "$LOG_FILE" && -f "$LOG_FILE" && -t 0 && -t 1 ]]; then
+    if (( rc != 0 && rc < 128 )) && [[ -n "$LOG_FILE" && -f "$LOG_FILE" && -t 0 && -t 1 ]]; then
         printf '\n'
         if (( !RESULT_SHOWN )); then
             ui_rule
@@ -961,11 +971,11 @@ rpm_audit_snapshot() (
         [[ -s "$normalized" ]] || return 1
         # 在检查失败时，只认可已识别的软件包一致性诊断。
         # 遇到未知程序错误拒绝继续自动安装。
-        if ! grep -Eiq \
-            'duplicate|missing requires|missing requirement|installed conflicts|conflicts with|obsoletes|nothing provides|requires .*but none|missing provides' \
-            "$normalized"; then
-            return 1
-        fi
+        awk '
+            tolower($0) !~ /duplicate|missing requires|missing requirement|installed conflicts?|conflicts with|obsoletes|is obsoleted by|nothing provides|requires .*but none|missing provides|provides .* but it cannot be found/ {
+                exit 1
+            }
+        ' "$normalized" || return 1
     fi
     sort -u "$normalized" > "$destination" ||
         return 1
@@ -1121,9 +1131,11 @@ apt_update() {
             update > "$output" 2>&1 || rc=$?
         cat "$output" >> "$LOG_FILE"
         if (( VERBOSE )); then cat "$output"; fi
+        # 子进程被信号终止时保留退出码，不能依据中断前的 404 继续换源。
+        if (( rc >= 128 )); then exit "$rc"; fi
 
         if (( rc == 0 )) &&
-            ! grep -Eq '^(Err:|E:|W: (Failed to fetch|Some index files failed))' "$output"; then
+            ! grep -Eq '^(Err:|E:|Error:|(W|Warning):[[:space:]]+(Failed to fetch|Some index files failed))' "$output"; then
             rm -f -- "$output"
             APT_UPDATED=1
             ok "软件包索引已更新。"
@@ -1369,11 +1381,11 @@ except Exception:
 print(len(updates))
 PYAPTARCHIVE
     )" || {
-        warn "Bullseye Security 归档源已用于本次安装，但系统源持久修复失败。"
+        warn_repo_write "Bullseye Security 归档源已用于本次安装，但系统源持久修复失败。"
         return 1
     }
     read -r count <<< "$result"
-    [[ "$count" =~ ^[0-9]+$ ]] || { warn "无法确认 Debian 11 软件源持久修复结果。"; return 1; }
+    [[ "$count" =~ ^[0-9]+$ ]] || { warn_repo_write "无法确认 Debian 11 软件源持久修复结果。"; return 1; }
     if (( count > 0 )); then
         SOURCE_MODE="Debian Security 官方归档（仅修复 Security 条目）"
         ok "已将 Bullseye Security 官方归档地址写回对应软件源，其他源条目保持不变。"
@@ -1385,7 +1397,7 @@ PYAPTARCHIVE
 # 返回值决定是否重试，输出仅包含允许切换的官方源。
 apt_404_urls() {
     awk -v os="$OS_ID" '
-        function record(url, suite,    host) {
+        function record(url, suite, item,    host) {
             found=1
             host=tolower(url)
             if (os=="debian" && host !~ /^https?:\/\/(deb|security)\.debian\.org\//) return
@@ -1393,8 +1405,8 @@ apt_404_urls() {
             if (os!="debian" && os!="ubuntu") return
             sub(/\/$/, "", url)
             sub(/\/.*/, "", suite)
-            if (url ~ /\/debian-security$/ && suite ~ /^[a-z][a-z0-9-]*$/)
-                url=url "/dists/" suite
+            if (url ~ /\/debian-security$/ && suite ~ /^[a-z][a-z0-9-]*$/ && item ~ /^(InRelease|Release)$/)
+                url=url "/dists/" suite "/" item
             if (!seen[url]++) print url
         }
         function is404(msg) {
@@ -1403,15 +1415,16 @@ apt_404_urls() {
         {
             line=$0
             sub(/^[[:space:]]+/, "", line)
-            if (pending!="" && is404(line)) record(pending, suite)
+            if (pending!="" && is404(line)) record(pending, suite, item)
             pending=""
             if (line ~ /^Err:[0-9]+[[:space:]]+https?:\/\//) {
                 pending=$2
                 suite=$3
+                item=$4
             } else if (sub(/^((E|W|Error|Warning):[[:space:]]*)?Failed to fetch[[:space:]]+/, "", line)) {
                 url=line
                 sub(/[[:space:]].*/, "", url)
-                if (url ~ /^https?:\/\// && is404(substr(line,length(url)+1))) record(url, "")
+                if (url ~ /^https?:\/\// && is404(substr(line,length(url)+1))) record(url, "", "")
             }
         }
         END {exit !found}
@@ -1449,8 +1462,9 @@ def rewrite_uri(uri,suites,path):
     if os_id=="debian":
         if os_major=="11" and clean in ("http://deb.debian.org/debian-security","https://deb.debian.org/debian-security","http://security.debian.org/debian-security","https://security.debian.org/debian-security"):
             if "bullseye-security" not in suites: return uri,False
-            indexes=[f for f in failed if f.startswith(clean+"/dists/")]
-            if indexes and not any(f.split("/dists/",1)[1].split("/")[0]=="bullseye-security" for f in indexes):
+            # 单个包或组件缺失不表示仓库迁移。先刷新原索引，只有发行元数据
+            # 本身返回 404 时才允许切换并在成功后写回系统源。
+            if not any(clean+"/dists/bullseye-security/"+name in failed for name in ("InRelease","Release")):
                 return uri,False
             urls=targets.setdefault(os.path.relpath(path,root),[])
             if clean not in urls: urls.append(clean)
@@ -2047,7 +2061,16 @@ def mark_committing():
 def yum_run():
     import yum
     import yum.constants
-    base = yum.YumBase()
+
+    # YUM 3 的 processTransaction 不转交底层 RPM 事务的结果。
+    class InstallBase(yum.YumBase):
+        def runTransaction(self, *args, **kwargs):
+            result = yum.YumBase.runTransaction(self, *args, **kwargs)
+            if getattr(result, "return_code", 0) != 0:
+                fail("YUM transaction returned an error.")
+            return result
+
+    base = InstallBase()
     locked = False
     try:
         base.preconf.init_plugins = False
@@ -2170,6 +2193,7 @@ def yum_run():
 def dnf_run():
     import dnf
     import dnf.transaction
+    import libdnf.transaction
     base = dnf.Base()
     try:
         conf = base.conf
@@ -2303,6 +2327,10 @@ def dnf_run():
         # Do not create a second independent RPM database.
         mark_committing()
         base.do_transaction()
+        # DNF 4 可能正常返回历史记录 ID，但单个 RPM 项已标为失败。
+        for item in base.transaction:
+            if item.state == libdnf.transaction.TransactionItemState_ERROR:
+                fail("DNF transaction failed: " + str(item))
         check_result(before, packages)
         return 0
     finally:
@@ -2408,12 +2436,13 @@ rpm_install_safe() {
         cat "$output" >> "$LOG_FILE"
         if (( VERBOSE )); then cat "$output"; fi
         if (( rc == 0 )); then break; fi
+        if (( rc >= 128 )); then exit "$rc"; fi
 
         # RPM helper 在下载完成并通过签名校验后才创建 commit 标记。
         # 只有尚未进入 RPM 写事务、且明确是 HTTP 404 时才刷新元数据重试。
         if (( attempt == 1 )) &&
             [[ ! -e "$WORK_DIR/rpm-plan.commit" ]] &&
-            grep -Eiq 'HTTP Error 404|Status code: 404|Curl error \(22\).*404|404 Not Found' "$output"; then
+            grep -Eiq '(HTTP Error|Status code:|returned error:|HTTP/[0-9.]+)[[:space:]]+404([^0-9]|$)|(^|[[:space:]]|\[)404[[:space:]]+Not Found' "$output"; then
             warn "$PKG_MANAGER 下载阶段遇到 HTTP 404，正在清理临时仓库元数据并重试；若仓库使用 mirrorlist/metalink，将重新选择镜像。"
             rpm_refresh_metadata_after_404 ||
                 die "$PKG_MANAGER 元数据刷新失败，已停止重试。"
@@ -2809,7 +2838,10 @@ persist_apt_docker_repo() {
             die "无法准备 Docker APT 源。"
         if ! apt-get indextargets --no-release-info -o "Dir::Etc::sourceparts=$parts" \
             'Identifier: Packages' >/dev/null 2>>"$LOG_FILE"; then
-            warn "Docker APT 源与现有配置冲突，未写入新源，请核对 $OS_CODENAME / $ARCH 的仓库设置。"
+            if [[ -z "$APT_DOCKER_SOURCE_WARNING" ]]; then
+                APT_DOCKER_SOURCE_WARNING="Docker APT 源与现有配置冲突，未写入新源，请核对 $OS_CODENAME / $ARCH 的仓库设置。"
+                warn_repo_write "$APT_DOCKER_SOURCE_WARNING"
+            fi
             return 0
         fi
     fi
@@ -2911,7 +2943,7 @@ EOF
     persist_root_file "$WORK_DIR/docker-persist.repo" "$source_destination" 0644
     if command_exists restorecon; then
         restorecon -F "$key_destination" "$source_destination" >/dev/null 2>&1 ||
-            warn "Docker 仓库文件已写入，但 SELinux 文件上下文未能自动刷新。"
+            warn_repo_write "Docker 仓库文件已写入，但 SELinux 文件上下文未能自动刷新。"
     fi
     ok "Docker CE 官方 RPM 仓库和已验证公钥已持久化。"
 }
@@ -3003,7 +3035,8 @@ verify_apt_candidate() {
     local mode="$2"
     local policy candidate
     VERIFIED_VERSION=""
-    policy="$(apt_cache policy "$package" 2>&1)" ||
+    # 重复源等警告不属于版本表，保留在日志中，避免误作候选来源。
+    policy="$(apt_cache policy "$package" 2>>"$LOG_FILE")" ||
         die "无法查询 $package 的候选版本。"
     printf '%s\n' "$policy" >> "$LOG_FILE"
     candidate="$(
@@ -3140,11 +3173,15 @@ wait_for_docker() {
 
 ensure_docker_service() {
     # 在仅检查模式下，连接仍由 systemd 监听的套接字会唤醒已停止的服务。
-    if (( CHECK_ONLY )) && is_systemd &&
-        timeout -k 2 10 systemctl is-active --quiet docker.socket >/dev/null 2>&1 &&
-        ! timeout -k 2 10 systemctl is-active --quiet docker.service >/dev/null 2>&1; then
-        DOCKER_SOCKET_IDLE=1
-        return 1
+    if (( CHECK_ONLY )) && is_systemd; then
+        local socket_rc=0
+        timeout -k 2 10 systemctl is-active --quiet docker.socket >/dev/null 2>&1 || socket_rc=$?
+        # 3/4 为未活动或单元不存在。超时或总线错误时，仍需确认服务正在运行。
+        if (( socket_rc != 3 && socket_rc != 4 )) &&
+            ! timeout -k 2 10 systemctl is-active --quiet docker.service >/dev/null 2>&1; then
+            DOCKER_SOCKET_IDLE=1
+            return 1
+        fi
     fi
     if docker_ready; then
         DOCKER_RUNNING=1
@@ -3462,7 +3499,7 @@ finish_optional() {
 }
 
 try_buildx() {
-    local previous_apt_dir="$APT_TEMP_DIR" count source status rpm_count
+    local previous_apt_dir="$APT_TEMP_DIR" count source status rpm_count source_warning repo_warning
     local previous_install_count="$INSTALL_COUNT"
     detect_docker_source
     if [[ "$DOCKER_SOURCE" == unknown ]]; then
@@ -3470,6 +3507,7 @@ try_buildx() {
         return 0
     fi
     info "正在检查可选的 Buildx 安装计划…"
+    : > "$WORK_DIR/buildx-repo-warnings"
     (
         trap - ERR
         trap 'finish_optional "$?"' EXIT
@@ -3486,10 +3524,14 @@ try_buildx() {
         install_packages "${DOCKER_PACKAGES[@]}"
         persist_docker_repo
         if [[ "$DOCKER_SOURCE" == ce ]]; then SOURCE_MODE="$SOURCE_MODE + Docker CE"; fi
-        printf '%s\n%s\n%s\n' "$INSTALL_COUNT" "$SOURCE_MODE" "$RPM_AUDIT_COUNT" > "$WORK_DIR/buildx-result"
+        printf '%s\n' "$INSTALL_COUNT" "$SOURCE_MODE" "$RPM_AUDIT_COUNT" "$APT_DOCKER_SOURCE_WARNING" > "$WORK_DIR/buildx-result"
     ) > "$WORK_DIR/buildx-output" 2>&1
     cat "$WORK_DIR/buildx-output" >> "$LOG_FILE"
     if (( VERBOSE )); then cat "$WORK_DIR/buildx-output"; fi
+    # 归档源写回发生在选包之前，即使随后跳过补装也要提示。
+    while IFS= read -r repo_warning; do
+        warn "$repo_warning"
+    done < "$WORK_DIR/buildx-repo-warnings"
     if [[ ! -f "$WORK_DIR/buildx-status" ||
           -L "$WORK_DIR/buildx-status" ||
           ! -r "$WORK_DIR/buildx-status" ]]; then
@@ -3503,13 +3545,14 @@ try_buildx() {
     esac
     case "$status" in
         done)
-            { read -r count && read -r source && read -r rpm_count; } < "$WORK_DIR/buildx-result" ||
+            { read -r count && read -r source && read -r rpm_count && IFS= read -r source_warning; } < "$WORK_DIR/buildx-result" ||
                 die "无法读取 Buildx 安装结果。"
             [[ "$count" =~ ^[0-9]+$ && -n "$source" && "$rpm_count" =~ ^[0-9]+$ ]] ||
                 die "无法确认 Buildx 安装结果。"
             INSTALL_COUNT="$count"
             SOURCE_MODE="$source"
             RPM_AUDIT_COUNT="$rpm_count"
+            APT_DOCKER_SOURCE_WARNING="$source_warning"
             if (( RPM_AUDIT_COUNT )); then
                 RPM_AUDIT_STATUS="已有 $RPM_AUDIT_COUNT 条诊断记录"
             fi
@@ -3734,10 +3777,6 @@ main() {
     check_engine
     ui_step 4 "Compose / Buildx 检查"
     check_plugins
-    if (( !CHECK_ONLY )); then
-        detect_docker_source
-        persist_docker_repo
-    fi
     final_check
     show_result
 }
