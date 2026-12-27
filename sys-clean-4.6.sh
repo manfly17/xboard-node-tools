@@ -54,7 +54,7 @@ readonly SCHEDULE_LOG_DIR=/var/log/sys-clean
 # 统一界面规范：标题/选项使用青色，提示使用蓝色，成功使用绿色，
 # 警告使用黄色，错误使用红色；非交互输出自动禁用颜色。
 UI_WIDTH=66
-UI_C_TITLE='1;36' UI_C_SECTION='1' UI_C_MENU='1;36' UI_C_NORMAL=''
+UI_C_TITLE='1;36' UI_C_SECTION='1' UI_C_MENU='1;36'
 UI_C_INFO=36 UI_C_SUCCESS='1;32' UI_C_WARNING='1;33' UI_C_ERROR='1;31'
 UI_PICK='' UI_ASK='' UI_END=''
 MENU_BACK=0
@@ -1315,6 +1315,7 @@ execute_reviewed_removal() {
 }
 
 clean_apt() {
+    local lists="$SYSCLEAN_WORK/apt-clean-lists"
     ui_section "APT 下载缓存"
 
     if apt_is_busy; then
@@ -1322,7 +1323,14 @@ clean_apt() {
         return 1
     fi
 
-    if DEBIAN_FRONTEND=noninteractive apt-get -o Dir::Cache::pkgcache= -o Dir::Cache::srcpkgcache= clean </dev/null; then
+    # apt-get clean 也会清空 lists/partial。仅本次命令使用空索引目录，
+    # 真实索引下载残留只在深度清理时由 apt_indexes 按预览清单处理。
+    if [[ ! -d "$SYSCLEAN_WORK" ]] || ! mkdir -m 0700 -- "$lists" || ! mkdir -m 0700 -- "$lists/partial"; then
+        fail "无法创建临时索引目录，已保留 APT 下载缓存。"
+        return 1
+    fi
+    if DEBIAN_FRONTEND=noninteractive apt-get -o "Dir::State::lists=$lists/" \
+            -o Dir::Cache::pkgcache= -o Dir::Cache::srcpkgcache= clean </dev/null; then
         log "已清理 APT 下载缓存。"
     else
         fail "APT 下载缓存清理失败。"
@@ -1366,6 +1374,7 @@ apt_indexes() {
         return 1
     fi
     if ! count="$(timeout -k 5 90 "$SCAN_PYTHON" -I -S - "$action" "$SYSCLEAN_WORK" <<'PYAPT'
+import errno
 import fcntl
 import io
 import json
@@ -1444,6 +1453,12 @@ def has_skipped_ancestor(path, skipped):
         parent = os.path.dirname(parent)
     return False
 
+def approved_paths_for_cleanup(entries, skipped):
+    # 预览和执行都保留异常目录的全部子项，避免高估可清理数量。
+    return [path for path in entries
+            if path not in reserved and path not in skipped
+            and not has_skipped_ancestor(path, skipped)]
+
 def open_parent(root, rel, approved, mnt):
     parts = rel.split("/")
     fd = os.dup(root)
@@ -1483,8 +1498,10 @@ def remove_approved(root, rel, approved, current, mnt):
             try:
                 os.rmdir(name, dir_fd=fd)
                 return "removed"
-            except OSError:
-                return "not_empty"
+            except OSError as exc:
+                if exc.errno in (errno.ENOTEMPTY, errno.EEXIST, errno.EBUSY, errno.ENOENT):
+                    return "changed"
+                raise
         # 文件必须与预览时完全一致；新文件、替换文件、正在变化的文件一律保留。
         if not stat.S_ISREG(now.st_mode) or snapshot(now) != expected:
             return "changed"
@@ -1572,7 +1589,7 @@ def main():
         if skipped:
             print("  [注意]  已跳过链接、独立挂载点或权限异常的索引项目。",
                   file=sys.stderr)
-        return len([p for p in entries if p not in reserved and p not in skipped])
+        return len(approved_paths_for_cleanup(entries, skipped))
 
     # 增量复核：只处理预览时批准且当前仍保持身份/属性的对象。
     # 新增项目不加入本次清理；已消失或变化的项目单独跳过。
@@ -1582,11 +1599,7 @@ def main():
     added = len(current_paths - approved_paths)
     vanished = len(approved_paths - current_paths)
     skipped_now = set(skipped) | set(approved_skipped)
-    candidates = [
-        path for path in approved
-        if path not in reserved and path not in skipped_now
-        and not has_skipped_ancestor(path, skipped_now)
-    ]
+    candidates = approved_paths_for_cleanup(approved, skipped_now)
     # 先删除文件，再从最深层向上尝试 rmdir；绝不递归删除目录。
     files = [p for p in candidates if not stat.S_ISDIR(approved[p][2])]
     dirs = [p for p in candidates if stat.S_ISDIR(approved[p][2])]
@@ -1596,7 +1609,7 @@ def main():
         result = remove_approved(fd, rel, approved, entries, mnt)
         if result == "removed":
             removed += 1
-        elif result in ("changed", "not_empty"):
+        elif result == "changed":
             changed += 1
     if added or changed or vanished or skipped_now:
         print("  [提示] APT 索引逐项复核：已清理 %d 项，新增 %d 项、变化/占用 %d 项、已消失 %d 项；异常路径已保留。" %
@@ -2046,8 +2059,10 @@ system_cleanup() {
     esac
     if ! command -v timeout >/dev/null; then err "缺少 timeout，已停止清理。"; return 1; fi
     SYSCLEAN_SCAN_LIMITATION=0
-    select_python || can_scan=0
-    if [[ "$mode" == deep && "$can_scan" == 0 ]]; then SYSCLEAN_SCAN_LIMITATION=1; fi
+    if ! select_python; then
+        can_scan=0
+        SYSCLEAN_SCAN_LIMITATION=1
+    fi
     run_with_cleanup_lock system_cleanup_locked
 }
 
@@ -2179,6 +2194,8 @@ network_snapshot() {
 # 已停止的容器可能没有活动端点，但保留了网络名称和网络 ID。
 container_networks() {
     local output id
+    # 尚未启动的容器可能只在 HostConfig 中指定网络，尚无活动端点。
+    local fmt='{{with .HostConfig}}{{println .NetworkMode}}{{end}}{{range $k,$v := .NetworkSettings.Networks}}{{println $k}}{{println $v.NetworkID}}{{end}}'
     local -a batch=()
     output="$(docker_cli ps -aq --no-trunc)" || return 1
     while IFS= read -r id; do
@@ -2186,17 +2203,28 @@ container_networks() {
         [[ "$id" =~ ^[a-fA-F0-9]{64}$ ]] || return 1
         batch+=("$id")
         if (( ${#batch[@]} == 64 )); then
-            docker_cli container inspect --format "{{range \$k,\$v := .NetworkSettings.Networks}}{{println \$k}}{{println \$v.NetworkID}}{{end}}" "${batch[@]}" || return 1
+            docker_cli container inspect --format "$fmt" "${batch[@]}" || return 1
             batch=()
         fi
     done <<< "$output"
     if (( ${#batch[@]} )); then
-        docker_cli container inspect --format "{{range \$k,\$v := .NetworkSettings.Networks}}{{println \$k}}{{println \$v.NetworkID}}{{end}}" "${batch[@]}" || return 1
+        docker_cli container inspect --format "$fmt" "${batch[@]}" || return 1
     fi
 }
 
 network_in_use() {
-    [[ $'\n'"$1"$'\n' == *$'\n'"$2"$'\n'* || $'\n'"$1"$'\n' == *$'\n'"$3"$'\n'* ]]
+    local ref full
+    [[ $'\n'"$1"$'\n' == *$'\n'"$2"$'\n'* || $'\n'"$1"$'\n' == *$'\n'"$3"$'\n'* ]] && return 0
+    # NetworkMode 可为短 ID，也可能是恰好形似短 ID 的网络名。只核实匹配的前缀。
+    while IFS= read -r ref; do
+        [[ "$ref" =~ ^[a-f0-9]{1,63}$ && "$2" == "$ref"* ]] || continue
+        if ! full="$(docker_cli network inspect --format '{{.Id}}' "$ref" 2>/dev/null)" ||
+           [[ ! "$full" =~ ^[a-zA-Z0-9]{12,64}$ ]]; then
+            full="$(docker_cli network inspect --format '{{.ID}}' "$ref" 2>/dev/null)" || return 0
+        fi
+        [[ ! "$full" =~ ^[a-zA-Z0-9]{12,64}$ || "$full" == "$2" ]] && return 0
+    done <<< "$1"
+    return 1
 }
 
 docker_network_list() {
@@ -2384,11 +2412,15 @@ docker_scheduled_cleanup() {
 
 # 只读页面不连接仍在监听的 docker.socket，以免唤醒已停止的服务。
 check_docker_readonly() {
-    if has_systemd &&
-       timeout -k 2 10 systemctl is-active --quiet docker.socket >/dev/null 2>&1 &&
-       ! timeout -k 2 10 systemctl is-active --quiet docker.service >/dev/null 2>&1; then
-        ui_field "Docker" "服务未确认运行，跳过只读查询" 33
-        return 1
+    local socket_rc=0
+    if has_systemd; then
+        timeout -k 2 10 systemctl is-active --quiet docker.socket >/dev/null 2>&1 || socket_rc=$?
+        # 只有明确未运行或不存在才可跳过服务检查。超时和查询错误不代表套接字已关闭。
+        if (( socket_rc != 3 && socket_rc != 4 )) &&
+           ! timeout -k 2 10 systemctl is-active --quiet docker.service >/dev/null 2>&1; then
+            ui_field "Docker" "服务未确认运行，跳过只读查询" 33
+            return 1
+        fi
     fi
     check_docker
 }
@@ -3358,7 +3390,7 @@ schedule_delete() {
 
 # 摘要和详细日志共用任务选择逻辑：单任务直接查看，多任务先选择编号。
 schedule_choose_log_task() {
-    local kind="$1" file base id stamp display_time status timer_file plan profile interval_value
+    local kind="$1" file base id stamp display_time status timer_file service plan profile interval_value
     local -a ids=()
     local -A dates=() statuses=() plans=() profiles=()
     local choice
@@ -3392,7 +3424,11 @@ schedule_choose_log_task() {
             plan="$(sed -E 's/^Mon \*-\*-\* /每周一 /; s/^Tue \*-\*-\* /每周二 /; s/^Wed \*-\*-\* /每周三 /; s/^Thu \*-\*-\* /每周四 /; s/^Fri \*-\*-\* /每周五 /; s/^Sat \*-\*-\* /每周六 /; s/^Sun \*-\*-\* /每周日 /; s/^\*-\*-\* /每天 /; s/^\*-\*-([0-9]+) /每月 \1 日 /' <<< "$plan")"
         fi
         plans["$id"]="$plan"
-        profile="$(sed -nE 's/.*--scheduled[[:space:]]+(safe-docker|deep-docker|safe|deep|docker)([[:space:]]|$).*/\1/p' "$UNIT_DIR/$SCHEDULE_UNIT_PREFIX-$id.service" 2>/dev/null | head -n1 || true)"
+        service="$UNIT_DIR/$SCHEDULE_UNIT_PREFIX-$id.service"
+        profile=""
+        if [[ -f "$service" && ! -L "$service" ]]; then
+            profile="$(sed -nE 's/.*--scheduled[[:space:]]+(safe-docker|deep-docker|safe|deep|docker)([[:space:]]|$).*/\1/p' "$service" 2>/dev/null | head -n1 || true)"
+        fi
         if [[ -n "$profile" ]]; then
             profile="$(schedule_profile_label "$profile")"
             profile="${profile%%（*}"
@@ -3826,7 +3862,15 @@ run_scheduled_profile() {
                 else
                     status=$?
                     note="系统清理未完成"
-                    if (( SYSCLEAN_SCAN_LIMITATION )); then
+                fi
+                if (( SYSCLEAN_SCAN_LIMITATION )); then
+                    if [[ "$profile" == safe* ]]; then
+                        if (( status == 0 )); then
+                            result="部分完成"
+                            note="系统清理部分完成"
+                        fi
+                        note+="，缺少 Python 3.6+，已跳过安装残留和崩溃报告扫描"
+                    else
                         note="系统清理未完成：逐项扫描不可用，轮转日志、临时文件和崩溃报告已保留"
                     fi
                 fi
@@ -3852,6 +3896,8 @@ run_scheduled_profile() {
         printf '\n'
         if (( status != 0 )); then
             if (( completed )); then result="部分完成"; else result="未完成"; fi
+        fi
+        if [[ "$result" != 已完成 ]]; then
             printf '执行结果：%s\n执行说明：%s\n' "$result" "$note"
         fi
         printf '任务退出码 %s\n' "$status"
@@ -3881,7 +3927,11 @@ run_scheduled_profile() {
         echo "脚本版本：$SCRIPT_VERSION"
         echo "清理类型：$profile_label"
         echo "执行状态：$result"
-        if (( status != 0 )); then echo "执行说明：$note  退出码 $status"; fi
+        if (( status != 0 )); then
+            echo "执行说明：$note  退出码 $status"
+        elif [[ "$result" != 已完成 ]]; then
+            echo "执行说明：$note"
+        fi
         echo "根分区使用率：${before_pct:-未知} -> ${after_pct:-未知}"
         if [[ -z "$delta" ]]; then
             echo "根分区净变化：无法统计"
@@ -3966,14 +4016,15 @@ main() {
 
         SYSCLEAN_SCHEDULED_PROFILE="$2"
         SYSCLEAN_SCHEDULED_STARTED="$(date '+%Y-%m-%d %H:%M:%S %Z')"
-        SYSCLEAN_SCHEDULED_FAILURE_REASON="环境检查失败"
         check_root
-        acquire_lock "$CLEANUP_LOCK_FILE" 30 || exit 1
-        CLEANUP_LOCK_HELD=1
+        SYSCLEAN_SCHEDULED_FAILURE_REASON="获取清理锁失败，本次未执行"
         trap 'scheduled_preflight_exit_summary "$?"' EXIT
         trap 'exit 130' INT
         trap 'exit 143' TERM
         trap 'exit 129' HUP
+        acquire_lock "$CLEANUP_LOCK_FILE" 30 || exit 1
+        CLEANUP_LOCK_HELD=1
+        SYSCLEAN_SCHEDULED_FAILURE_REASON="环境检查失败"
         check_system || return 1
         check_arch || return 1
         SYSCLEAN_SCHEDULED_FAILURE_REASON="运行期间异常中断"
