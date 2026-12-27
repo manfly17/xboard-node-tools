@@ -14,7 +14,7 @@
 适用于使用 systemd 运行 AriNode 的 Linux 主机。
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/manfly17/xboard-node-tools/main/AriNode-4.0.sh \
+curl -fsSL https://raw.githubusercontent.com/manfly17/xboard-node-tools/main/AriNode-4.1.sh \
   -o /root/AriNode.sh && \
 chmod +x /root/AriNode.sh && \
 ln -sfn /root/AriNode.sh /usr/local/bin/ari-node && \
@@ -32,7 +32,7 @@ ari-node
 适用于使用 Docker Compose 部署 Xboard-Node 的 Linux 主机。首次部署前，请确认 Docker Engine 与 Docker Compose V2 已安装；也可先运行下方的系统依赖安装脚本。
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/manfly17/xboard-node-tools/main/xboard-node-4.0.sh \
+curl -fsSL https://raw.githubusercontent.com/manfly17/xboard-node-tools/main/xboard-node-4.1.sh \
   -o /root/xboard-node.sh && \
 chmod +x /root/xboard-node.sh && \
 ln -sfn /root/xboard-node.sh /usr/local/bin/xbnode && \
