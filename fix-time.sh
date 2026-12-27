@@ -654,7 +654,9 @@ def startup_state(unit, data=None):
 
     value = data.get("UnitFileState", "")
 
-    if value:
+    # chrony 的启用链接可能已写入，但重载失败时 UnitFileState 仍是旧值。
+    # 接管、回滚及复核均通过 is-enabled 读取实际的开机启动状态。
+    if value and unit not in CHRONY_UNITS:
         return value
 
     result = systemctl(
@@ -1393,6 +1395,27 @@ def verify_timer_links():
         check_directory(TIMER_LINK.parent)
 
 
+def is_vendor_timeout_dropin(path, dropins):
+    # 部分发行版为所有服务设置停止超时行为。仅识别这一份系统默认配置，
+    # 不接受其他路径、额外指令或与其他覆盖项同时出现的情况。
+    if path != SERVICE or dropins not in (
+        "/usr/lib/systemd/system/service.d/10-timeout-abort.conf",
+        "/lib/systemd/system/service.d/10-timeout-abort.conf",
+    ):
+        return False
+
+    config = Path(dropins)
+    if config.parts[1] == "lib" and os.path.realpath("/lib") == "/usr/lib":
+        config = Path("/usr") / config.relative_to("/")
+    snapshot = file_snapshot(config)
+    if snapshot is None:
+        return False
+
+    lines = [line.strip() for line in snapshot[0].split(b"\n")]
+    directives = [line for line in lines if line and not line.startswith((b"#", b";"))]
+    return directives == [b"[Service]", b"TimeoutStopFailureMode=abort"]
+
+
 def verify_systemd_files():
     verify_timer_links()
     for path in (SERVICE, TIMER):
@@ -1419,7 +1442,8 @@ def verify_systemd_files():
                 )
             )
 
-        if data.get("DropInPaths"):
+        dropins = data.get("DropInPaths")
+        if dropins and not is_vendor_timeout_dropin(path, dropins):
             raise AppError(
                 "{} 存在自定义覆盖配置，已停止修改。".format(
                     path.name
@@ -1619,10 +1643,13 @@ class Transaction:
                 if unit_exists(TIMER_NAME):
                     systemctl("stop", TIMER_NAME)
 
+                    # enable 创建链接后若重新加载失败，缓存仍可能显示 disabled。
                     if (not self.timer_link and not self.timer["enabled"]
-                            and unit_enabled(TIMER_NAME)):
+                            and (exists(TIMER_LINK) or unit_enabled(TIMER_NAME))):
                         verify_timer_links()
                         systemctl("disable", TIMER_NAME)
+                        if exists(TIMER_LINK):
+                            raise AppError("定时器启用链接未能撤销。")
 
                 if unit_exists(SERVICE_NAME):
                     systemctl("stop", SERVICE_NAME)
@@ -2330,7 +2357,9 @@ def request_time(name, url):
     # Date 取秒中点。用 TCP 建连和 HTTP 首字节耗时中较短者估算往返，
     # 避免计入 DNS、TLS 或长时间的服务端等待，再补上首字节后的接收耗时。
     rtt = max(0.0, min(connected - dns, first_byte - ready))
-    estimate = parsed.timestamp() + 0.5 + rtt / 2 + max(0.0, total - first_byte)
+    # 已通过校验的 Age 表示响应自生成以来的秒数，Date 仍是原始时间。
+    cache_age = int(ages[0]) if ages else 0
+    estimate = parsed.timestamp() + cache_age + 0.5 + rtt / 2 + max(0.0, total - first_byte)
 
     return {
         "name": name,
