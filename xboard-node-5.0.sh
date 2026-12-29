@@ -1891,12 +1891,9 @@ if cert_dir.is_symlink(): sys.exit("证书目录不能是符号链接")
 if kernel!="check": cert_dir.mkdir(parents=True, exist_ok=True)
 
 def ask_secret(prompt):
-    import getpass, warnings
     try:
-        with warnings.catch_warnings():
-            warnings.simplefilter("error",getpass.GetPassWarning)
-            return getpass.getpass(prompt).strip()
-    except (getpass.GetPassWarning,EOFError,OSError):
+        return input(prompt).strip()
+    except (EOFError, OSError):
         raise SystemExit("无法安全读取凭据，已取消配置。") from None
 
 
@@ -2603,13 +2600,13 @@ def make_cert(node_id, default_domain="",protocol="",explicit_sni="",previous_do
         if provider == "1":
             provider_name = "cloudflare"
             env = {
-                "CLOUDFLARE_DNS_API_TOKEN": ask_secret("  Cloudflare API Token（输入时不显示）： ")
+                "CLOUDFLARE_DNS_API_TOKEN": ask_secret("  Cloudflare API Token：")
             }
         elif provider == "2":
             provider_name = "alidns"
             env = {
-                "ALICLOUD_ACCESS_KEY_ID": ask_secret("  AliDNS AccessKey ID（输入时不显示）： "),
-                "ALICLOUD_ACCESS_KEY_SECRET": ask_secret("  AliDNS AccessKey Secret（输入时不显示）： ")
+                "ALICLOUD_ACCESS_KEY_ID": ask_secret("  AliDNS AccessKey ID："),
+                "ALICLOUD_ACCESS_KEY_SECRET": ask_secret("  AliDNS AccessKey Secret：")
             }
         else:
             raise ValueError("无效的 DNS 服务商编号，请输入 1 或 2。")
