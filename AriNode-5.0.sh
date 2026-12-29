@@ -5247,8 +5247,11 @@ menu_service_action() {
 
 status_node() {
     local rc=0
+    echo
+    ui_heading "服务状态"
     systemctl status "$SERVICE" --no-pager || rc=$?
     echo
+    ui_heading "服务启动状态"
     if command -v systemctl >/dev/null 2>&1; then
         printf '  开机启动  '
         systemctl is-enabled "$SERVICE" 2>/dev/null || true
@@ -5260,6 +5263,7 @@ status_node() {
 }
 logs_node() {
     require_arinode || return 1
+    ui_heading "实时日志"
     ui_note 36 "日志" "按 Ctrl+C 停止查看日志。"
     local rc=0 interrupted=0
     trap 'interrupted=1' INT
@@ -5572,7 +5576,8 @@ print("\n".join(args))' "$editor")" || return 1
         restart_with_transaction "$txn_dir" "$was_active" "${edit_files[@]}"
     else
         rm -rf -- "$txn_dir"
-        yellow "配置已保存，部分修改可能已生效。内核等变更仍可能需要重启，本次临时回滚快照已清理。"
+        yellow "配置已保存，部分修改可能已生效。"
+        yellow "内核等变更仍可能需要重启，本次临时回滚快照已清理。"
     fi
 }
 
