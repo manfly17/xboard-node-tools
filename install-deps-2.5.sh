@@ -9,7 +9,9 @@
 # 包源须提供对应版本和架构的签名包。老系统能检查，不保证有可安装的包。
 # 全新安装 Docker 需要 systemd。CentOS 采用 YUM 3 或 DNF 4 原生事务。
 #
-# 安装时只允许新增软件包，不做系统升级，不替换现有 Docker，不修复历史异常。
+# 只补装缺失项，允许同一发行版内经强依赖关系验证的必要升级。
+# 拒绝删除、降级、重装、改动锁定包或升级受保护的核心组件和容器运行时。
+# 不做全系统升级，不替换现有 Docker，不修复历史异常。
 # 普通备用源仅在本次运行中临时使用。Debian 11 Security 迁移例外：仅修复对应源条目，原内容暂存于内存，失败时尝试恢复；不创建备份文件。
 # Docker CE 安装成功后持久化其官方仓库与已验证密钥；不覆盖用户已有配置。
 # 不关闭签名检查、防火墙或 SELinux。
@@ -81,6 +83,7 @@ WORK_DIR=""
 LOG_FILE=""
 
 INSTALL_COUNT=0
+UPGRADE_COUNT=0
 ERROR_COUNT=0
 WARNING_COUNT=0
 
@@ -139,8 +142,12 @@ APT_BASE_OPTIONS=(
     -o "Acquire::https::Verify-Peer=true"
     -o "Acquire::https::Verify-Host=true"
     -o "APT::Get::AllowUnauthenticated=false"
+    -o "APT::Ignore-Hold=false"
+    -o "APT::Get::AutomaticRemove=false"
+    -o "APT::Install-Suggests=false"
     -o "APT::Get::allow-downgrades=false"
     -o "APT::Get::allow-change-held-packages=false"
+    -o "APT::Get::allow-remove-essential=false"
     -o "Acquire::AllowInsecureRepositories=false"
     -o "Acquire::AllowDowngradeToInsecureRepositories=false"
 )
@@ -297,6 +304,10 @@ ui_line() {
 
 # 执行输出状态词与颜色一一对应，避免同义状态混用。
 info()      { ui_line 36 信息 "$*"; }
+# Buildx 在子进程中运行，升级计划也要在写入前显示。
+plan_notice() {
+    if (( OPTIONAL )); then info "$@" >&4; else info "$@"; fi
+}
 ok()        { ui_line '1;32' 成功 "$*"; }
 installed() { ui_line '32' 就绪 "$*"; }
 missing()   { ui_line 33 缺少 "$*"; }
@@ -494,6 +505,9 @@ show_help() {
     ui_field 'CentOS / Stream' 'x86_64 / aarch64 / ppc64le / s390x'
     ui_section "依赖与安装条件"
     ui_field '基础依赖' 'ca-certificates、curl、git、python3'
+    ui_field '依赖升级' '只允许补装所必需的同发行版依赖升级，执行前列出版本变化'
+    ui_field '保护措施' '拒绝删除、降级、替换、改动锁定包及升级现有容器和系统核心组件'
+    ui_field '风险提示' '依赖更新可能触发服务重启。安装失败时不会自动回滚。'
     ui_field '容器环境' 'Docker Engine、Compose 2 及以上版本'
     ui_field '推荐插件' 'Buildx'
     ui_field '新装引擎' '需要 systemd 和对应版本、架构的签名包'
@@ -1124,7 +1138,7 @@ apt_update() {
     for attempt in 1 2; do
         output="$(mktemp "$WORK_DIR/apt-update.XXXXXXXX")" ||
             die "无法创建 APT 输出文件。"
-        info "正在刷新软件包索引…"
+        info "正在刷新本次运行的临时软件包索引…"
         rc=0
         apt_get \
             -o APT::Update::Error-Mode=any \
@@ -1138,7 +1152,7 @@ apt_update() {
             ! grep -Eq '^(Err:|E:|Error:|(W|Warning):[[:space:]]+(Failed to fetch|Some index files failed))' "$output"; then
             rm -f -- "$output"
             APT_UPDATED=1
-            ok "软件包索引已更新。"
+            ok "临时索引已更新，系统 APT 索引保持不变。"
             if (( APT_DEBIAN11_ARCHIVE_PENDING )); then
                 APT_DEBIAN11_ARCHIVE_PENDING=0
                 persist_debian11_archive_sources || :
@@ -1169,12 +1183,19 @@ apt_update() {
 
 # ── APT 安装计划与执行前核对 ──────────────────────────────────
 
-prepare_apt_guard() {
-    local simulation="$1" dir="$2"
+# 统一解析模拟结果。每行依次为包名、架构、旧版本（新增为 -）、目标版本。
+write_apt_plan() {
     awk -v native="$ARCH" '
         $1=="Remv" || $1=="Purg" {exit 1}
         $1=="Inst" {
-            if ($3 !~ /^\(.+/ || split($2,p,":")>2 ||
+            old="-"
+            target=$3
+            if ($3 ~ /^\[[0-9A-Za-z.+:~-]+\]$/) {
+                old=substr($3,2,length($3)-2)
+                if (old=="-") exit 1
+                target=$4
+            }
+            if (target !~ /^\(.+/ || split($2,p,":")>2 ||
                 p[1] !~ /^[a-z0-9][a-z0-9+.-]*$/ || names[p[1]]++) exit 1
             arch=(p[2] ? p[2] : native)
             if (arch!=native && arch!="all") exit 1
@@ -1183,25 +1204,252 @@ prepare_apt_guard() {
                 if (arch!=native && arch!="all") exit 1
                 if (p[2] && p[2]!=arch) exit 1
             }
-            version=substr($3,2)
+            version=substr(target,2)
             sub(/\)$/, "", version)
-            if (version !~ /^[0-9A-Za-z.+:~-]+$/) exit 1
-            print p[1],arch,version
+            if (version=="-" || version !~ /^[0-9A-Za-z.+:~-]+$/) exit 1
+            print p[1],arch,old,version
             seen++
         }
         END {if (!seen) exit 1}
-    ' <<< "$simulation" > "$dir/plan" || return 1
-    # APT v3 同一个新包可以同时有解包和配置两行，按解包记录核对完整性。
+    ' <<< "$1"
+}
+
+# 保护已有应用、系统基础组件、远程管理、网络、引导和容器运行时。
+# 这里只判断升级，首次安装 Docker、Compose 等仍走原安装渠道。
+apt_protected_package() {
+    case "$1" in
+        docker*|moby-*|containerd*|runc|podman*|cri-o*|buildah*|lxc*|lxd*|kube*|\
+        linux-*|kernel*|grub*|shim*|initramfs*|dracut*|u-boot*|efibootmgr|firmware-*|\
+        systemd*|libsystemd*|init|sysvinit*|udev|libudev*|dbus*|libdbus*|\
+        apt|apt-*|libapt-*|dpkg*|base-files|base-passwd|debian-archive-keyring|ubuntu-keyring|\
+        libc6*|libc-bin|libc-dev-bin|libgcc*|libstdc++*|libcrypt1|libpam*|libnss*|\
+        openssh*|ssh|sudo*|login|passwd|bash|dash|coreutils|util-linux*|mount|\
+        network-manager*|netplan*|ifupdown*|iproute2|iptables*|nftables*|ufw|firewalld*|\
+        ca-certificates|curl|git|git-core|python3) return 0 ;;
+    esac
+    return 1
+}
+
+# 只检查本次选中的包和版本。用签名索引的 Origin、Codename 和架构
+# 识别发行版，兼容 VPS 镜像源。已安装的依赖不从 backports 升级。
+check_apt_plan_sources() {
+    local dir="$1"
+    shift
+    [[ -n "$OS_CODENAME" ]] || die "无法确认当前发行代号，已停止安装。"
+    apt_cache policy > "$dir/releases" 2>>"$LOG_FILE" || return 1
+    apt_cache policy "$@" > "$dir/policy" 2>>"$LOG_FILE" || return 1
+    cat "$dir/releases" "$dir/policy" >> "$LOG_FILE" || return 1
+    awk -v plan="$dir/plan" -v releases="$dir/releases" -v suite="$OS_CODENAME" \
+        -v os="$OS_ID" -v arch="$ARCH" '
+        function key() {return $2 " " $3 " " $4}
+        function approved(   docker) {
+            docker=(pkg ~ /^(docker-ce|docker-ce-cli|docker-ce-rootless-extras|docker-compose-plugin|docker-buildx-plugin|docker-model-plugin|docker-scan-plugin|containerd\.io)$/)
+            if ($4!=arch && $4!="all") return 0
+            if (docker) return !upgrade[pkg] && $2=="https://download.docker.com/linux/" os && $3==suite "/stable"
+            return (key() in sources) && !badsource[key()] && (!upgrade[pkg] || !backport[key()])
+        }
+        BEGIN {
+            while ((getline < plan)>0) {
+                target[$1]="v" $4
+                upgrade[$1]=($3!="-")
+            }
+            close(plan)
+        }
+        FILENAME==releases {
+            if ($1 ~ /^-?[0-9]+$/) idx=($5=="Packages" ? key() : "")
+            if ($1=="release" && idx!="") {
+                split("",tags)
+                n=split($2,fields,",")
+                for (i=1;i<=n;i++) {
+                    split(fields[i],kv,"=")
+                    tags[kv[1]]=kv[2]
+                }
+                code=tags["n"]
+                if (tags["o"]!=(os=="debian" ? "Debian" : "Ubuntu") ||
+                    (code!=suite && code!=suite "-updates" && code!=suite "-security" &&
+                     code!=suite "-backports") ||
+                    tags["a"] ~ /-proposed$/) badsource[idx]=1
+                if (code ~ /-backports$/ || tags["a"] ~ /-backports$/) backport[idx]=1
+                sources[idx]=1
+                idx=""
+            }
+            next
+        }
+        /^[^[:space:]]+:[[:space:]]*$/ {
+            pkg=$1
+            sub(/:$/, "", pkg)
+            sub(/:.*/, "", pkg)
+            active=0
+            next
+        }
+        $1=="Candidate:" {candidate[pkg]="v" $2; next}
+        {
+            sub(/^[[:space:]]*\*\*\*[[:space:]]+/, "")
+            if (NF>=2 && $2 ~ /^-?[0-9]+$/) {
+                active=("v" $1==target[pkg])
+                next
+            }
+            if (!active || !NF) next
+            if ($1 !~ /^-?[0-9]+$/ || $5!="Packages" || !approved()) bad[pkg]=1
+            else found[pkg]=1
+        }
+        END {
+            for (p in target)
+                if (!found[p] || bad[p] || (upgrade[p] && candidate[p]!=target[p])) {
+                    print "APT: 请核查 " p " 的候选版本、仓库和发行代号。" > "/dev/stderr"
+                    failed=1
+                }
+            exit (failed ? 1 : 0)
+        }
+    ' "$dir/releases" "$dir/policy"
+}
+
+# 只沿 Depends / Pre-Depends 追溯。安装建议、可选分支、虚拟包
+# 或单纯有新版都不能证明需要升级。无法确定时拒绝自动升级。
+check_apt_requirements() {
+    local dir="$1" name arch old target parent dep relation bound rc progress
+    shift
+    local -a specs=()
+    local -A current=() planned=() reached=()
+    for name in "$@"; do reached["${name%%=*}"]=1; done
+    while read -r name arch old target; do
+        specs+=("$name=$target")
+        current[$name]="$old"
+        planned[$name]="$target"
+    done < "$dir/plan"
+    apt_cache show "${specs[@]}" > "$dir/metadata" 2>>"$LOG_FILE" ||
+        die "无法读取安装计划中软件包的依赖信息。"
+    awk -v plan="$dir/plan" -v native="$ARCH" '
+        BEGIN {
+            while ((getline < plan)>0) {
+                versions[$1]="v" $4
+                arches[$1]=$2
+                old[$1]=$3
+            }
+            close(plan)
+            RS=""
+            FS="\n"
+        }
+        {
+            name=version=arch=deps=""
+            critical=0
+            for (i=1;i<=NF;i++) {
+                line=$i
+                if (line ~ /^Package: /) name=substr(line,10)
+                if (line ~ /^Version: /) version=substr(line,10)
+                if (line ~ /^Architecture: /) arch=substr(line,15)
+                if (line=="Protected: yes" || (line=="Essential: yes" && name!="perl-base")) critical=1
+                if (sub(/^(Pre-)?Depends:[[:space:]]*/, "", line))
+                    deps=deps "," line
+            }
+            if (!(name in versions) || versions[name]!="v" version || arches[name]!=arch) exit 1
+            if (old[name]!="-" && critical) exit 1
+            seen[name]=1
+            n=split(deps,terms,",")
+            for (i=1;i<=n;i++) {
+                t=terms[i]
+                gsub(/^[[:space:]]+|[[:space:]]+$/, "", t)
+                if (t ~ /\|/) continue
+                sub(/:(any|native)( |$)/, " ", t)
+                sub(":" native "( |$)", " ", t)
+                gsub(/[()]/, " ", t)
+                k=split(t,words," ")
+                dep=words[1]
+                if (!(dep in versions)) continue
+                if (k==1 && old[dep]=="-") print name,dep,"-","-"
+                if (k==3 && words[2] ~ /^(=|>=|>>|<=|<<)$/ && words[3] ~ /^[0-9A-Za-z.+:~-]+$/)
+                    print name,dep,words[2],words[3]
+            }
+        }
+        END {for (p in versions) if (!seen[p]) exit 1}
+    ' "$dir/metadata" > "$dir/edges" || die "依赖元数据不完整，或计划会升级受保护的系统包。"
+
+    # 先验证版本约束，再从所有缺失的目标包出发查找可达的依赖。
+    : > "$dir/required"
+    while read -r parent dep relation bound; do
+        if [[ "$relation" != - ]]; then
+            dpkg --compare-versions "${planned[$dep]}" "$relation" "$bound" || continue
+            if [[ "${current[$dep]}" != - ]]; then
+                rc=0
+                dpkg --compare-versions "${current[$dep]}" "$relation" "$bound" || rc=$?
+                (( rc == 1 )) || continue
+            fi
+        fi
+        printf '%s %s\n' "$parent" "$dep" >> "$dir/required"
+    done < "$dir/edges"
+    progress=1
+    while (( progress )); do
+        progress=0
+        while read -r parent dep; do
+            if [[ -n "${reached[$parent]:-}" && -z "${reached[$dep]:-}" ]]; then
+                reached[$dep]=1
+                progress=1
+                log_message "$parent 需要 $dep ${planned[$dep]}"
+            fi
+        done < "$dir/required"
+    done
+    for name in "${!current[@]}"; do
+        if [[ "${current[$name]}" != - && -z "${reached[$name]:-}" ]]; then
+            die "无法证明升级 $name 是本次补装的必要依赖，已取消安装。"
+        fi
+    done
+}
+
+verify_apt_plan() {
+    local dir="$1" name arch old target requested state essential protected
+    shift
+    local -a names=()
+    local -A added=()
+    while read -r name arch old target; do
+        names+=("$name")
+        if [[ "$old" == - ]]; then
+            added[$name]="$target"
+            continue
+        fi
+        if apt_protected_package "$name"; then
+            die "拒绝自动升级受保护的软件包 $name（$old → $target）。"
+        fi
+        dpkg --compare-versions "$old" lt "$target" ||
+            die "拒绝降级或重装 $name（$old → $target）。"
+        state="$(dpkg-query -W -f='${Status} ${Version} ${Architecture}|${Essential}|${Protected}\n' "$name" 2>>"$LOG_FILE")" ||
+            die "无法核对已安装的 $name。"
+        [[ "$state" == "install ok installed $old $arch|"* && "$state" != *$'\n'* ]] ||
+            die "$name 已锁定，或安装状态与计划不符。"
+        IFS='|' read -r essential protected <<< "${state#*|}"
+        # Debian 将 perl-base 标为 Essential。仅保留同一上游版本的必要修订。
+        if [[ "$protected" == yes || ( "$essential" == yes && "$name" != perl-base ) ||
+              ( "$name" == perl-base && "${old%-*}" != "${target%-*}" ) ]]; then
+            die "拒绝自动变更系统基础包 $name（$old → $target）。"
+        fi
+    done < "$dir/plan"
+    for requested in "$@"; do
+        name="${requested%%=*}"
+        [[ -n "${added[$name]:-}" && ( "$requested" == "$name" || "$requested" == "$name=${added[$name]}" ) ]] ||
+            die "补装目标 $requested 不在新增计划内，已停止安装。"
+    done
+    check_apt_plan_sources "$dir" "${names[@]}" ||
+        die "无法确认所有候选包均来自当前发行版或对应的 Docker 仓库。"
+    if (( ${#names[@]} > ${#added[@]} )); then
+        check_apt_requirements "$dir" "$@"
+    fi
+}
+
+
+prepare_apt_guard() {
+    local dir="$1"
+    # APT v3 对同一个包可同时给出解包和配置两行，按解包记录核对完整性。
     cat > "$dir/guard.awk" <<'GUARD' || return 1
 function reject() {
-    print "APT transaction differs from the approved install-only plan." > "/dev/stderr"
+    print "APT transaction differs from the approved plan." > "/dev/stderr"
     bad=1
     exit 1
 }
 BEGIN {
     while ((getline < plan)>0) {
-        if (NF!=3 || $1 in versions) reject()
-        versions[$1]="v" $3
+        if (NF!=4 || $1 in versions) reject()
+        previous[$1]="v" $3
+        oldarches[$1]=($3=="-" ? "-" : $2)
+        versions[$1]="v" $4
         arches[$1]=$2
         count++
     }
@@ -1216,8 +1464,9 @@ NR==1 {
     next
 }
 {
-    if (NF!=9 || $2!="-" || $3!="-" || $5!="<" ||
-        !($1 in versions) || "v" $6!=versions[$1] || $7!=arches[$1]) reject()
+    if (NF!=9 || $5!="<" || !($1 in versions) ||
+        "v" $2!=previous[$1] || $3!=oldarches[$1] ||
+        "v" $6!=versions[$1] || $7!=arches[$1]) reject()
     if ($9=="**CONFIGURE**") next
     if ($9 !~ /^\/.*\.deb$/ || unpacked[$1]++) reject()
     seen++
@@ -1604,6 +1853,7 @@ PYAPT404
 apt_install_safe() {
     local packages=("$@")
     local simulation count package output rc attempt
+    local arch old target upgrades state
     local -a APT_GUARD_OPTIONS=()
     (( $# > 0 )) || return 0
     (( !CHECK_ONLY )) ||
@@ -1612,6 +1862,7 @@ apt_install_safe() {
     for attempt in 1 2; do
         apt_update
         info "正在核对安装计划…"
+        # --no-upgrade 限定显式请求的包。传递依赖还要按模拟结果逐个核对。
         if ! simulation="$(
             apt_get \
                 -s \
@@ -1630,20 +1881,27 @@ apt_install_safe() {
             grep -E '^(Remv|Purg) ' <<< "$simulation" >&2
             die "安装计划需要删除已有软件包，已取消安装。"
         fi
-        if grep -Eq '^Inst [^ ]+ \[[^]]+\]' <<< "$simulation"; then
-            grep -E '^Inst [^ ]+ \[[^]]+\]' <<< "$simulation" >&2
-            die "安装计划需要升级、降级或替换已有软件包，已取消安装。"
-        fi
-        count="$(awk '$1=="Inst" {n++} END {print n+0}' <<< "$simulation")"
-        (( count > 0 )) || die "没有可验证的新增安装计划。"
-
-        info "计划新增 $count 个软件包，保留现有版本。"
         if [[ -z "$APT_GUARD_DIR" ]]; then
             APT_GUARD_DIR="$(mktemp -d "$WORK_DIR/plan.XXXXXXXX")" ||
                 die "无法创建 APT 事务检查目录。"
         fi
-        prepare_apt_guard "$simulation" "$APT_GUARD_DIR" ||
+        write_apt_plan "$simulation" > "$APT_GUARD_DIR/plan" ||
+            die "无法安全解析 APT 安装计划。"
+        verify_apt_plan "$APT_GUARD_DIR" "${packages[@]}"
+        prepare_apt_guard "$APT_GUARD_DIR" ||
             die "无法生成 APT 事务保护规则。"
+        count=0
+        upgrades=0
+        while read -r package arch old target; do
+            if [[ "$old" == - ]]; then
+                count=$((count + 1))
+            else
+                upgrades=$((upgrades + 1))
+                plan_notice "必要依赖升级  $package  $old → $target"
+            fi
+        done < "$APT_GUARD_DIR/plan"
+        (( count > 0 )) || die "没有可验证的新增安装计划。"
+        plan_notice "计划新增 $count 个软件包，升级 $upgrades 个必要依赖。"
 
         output="$(mktemp "$WORK_DIR/apt-install.XXXXXXXX")" ||
             die "无法创建 APT 安装输出文件。"
@@ -1705,15 +1963,18 @@ apt_install_safe() {
         die "APT 安装失败，已完成的安装不会自动回滚。"
     done
 
-    for package in "${packages[@]}"; do
-        pkg_installed "${package%%=*}" ||
-            die "安装后无法验证 ${package%%=*}。"
-    done
+    while read -r package arch old target; do
+        state="$(dpkg-query -W -f='${Status} ${Version} ${Architecture}\n' "$package" 2>>"$LOG_FILE")" ||
+            die "安装后无法查询 $package。"
+        [[ "$state" == "install ok installed $target $arch" ]] ||
+            die "安装后 $package 的状态、版本或架构与计划不符，已停止后续安装。"
+    done < "$APT_GUARD_DIR/plan"
     check_dpkg_state ||
         die "安装完成，但 APT 软件包状态检查未通过。"
     IN_TRANSACTION=0
     INSTALL_COUNT=$((INSTALL_COUNT + count))
-    ok "已安装 $count 个软件包。"
+    UPGRADE_COUNT=$((UPGRADE_COUNT + upgrades))
+    ok "已新增 $count 个软件包，升级 $upgrades 个必要依赖。"
 }
 
 # ── CentOS 临时软件源 ──────────────────────────────────
@@ -1901,6 +2162,8 @@ import os
 import sys
 import traceback
 import collections
+import re
+from fnmatch import fnmatchcase
 
 import rpm
 
@@ -1979,70 +2242,228 @@ def fingerprint(packages):
     )
 
 
-def check_plan(packages, before):
-    if not packages:
-        fail("Empty package transaction.")
-    old_names = set(item[0] for item in before)
-    new_names = set()
-    for package in packages:
-        name = str(package.name)
-        source = package_source(package)
-        if name in old_names:
-            fail("Existing package would be changed: " + name)
-        if name in new_names:
-            fail("Multiple package versions selected: " + name)
-        new_names.add(name)
-        if str(package.arch) not in (ARCH, "noarch"):
-            fail("Unexpected architecture: " + str(package))
-        if name in DOCKER_NAMES and source != DOCKER_REPO:
-            fail("Unexpected Docker package source: %s / %s" %
-                 (name, source))
-        if source == DOCKER_REPO and name not in DOCKER_NAMES:
-            fail("Unexpected Docker repository package: " + name)
-    for name in REQUESTED:
-        if name not in new_names:
-            fail("Requested package not present in plan: " + name)
-    with open(PLAN_FILE, "w") as output:
-        for package in packages:
-            output.write(
-                "%s\t%s\t%s\n" % (
-                    package.name,
-                    str(package),
-                    package_source(package)
-                )
-            )
-    print("Approved install-only transaction: %d package(s)." %
-          len(packages))
-    for package in packages:
-        print("  + %s [%s]" % (
-            package,
-            package_source(package)
-        ))
-    sys.stdout.flush()
+# 只允许新装，以及同名、同架构、严格升版的一对更新动作。
+# Python 2.7 (YUM 3) 和 Python 3 (DNF 4) 共用计划与结果检查。
+PROTECTED = (
+    "kernel*", "linux-firmware*", "grub*", "shim*", "dracut*", "efibootmgr",
+    "systemd*", "libsystemd*", "initscripts*", "dbus*", "udev*", "kmod*",
+    "centos*release*", "centos*repos*", "centos*gpg-keys*", "redhat-release*",
+    "glibc*", "libgcc*", "libstdc++*", "rpm*", "yum*", "dnf*", "libdnf*",
+    "python*-rpm*", "python*-dnf*", "platform-python*", "python", "python-libs",
+    "python2*", "python3", "python3-libs", "python36", "ca-certificates",
+    "git", "git-core", "curl", "curl-minimal", "openssh*", "sudo*", "pam*",
+    "bash", "coreutils*", "util-linux*", "filesystem", "shadow-utils*",
+    "NetworkManager*", "network-scripts*", "iproute*", "iptables*", "nftables*",
+    "firewalld*", "selinux-policy*", "libselinux*", "policycoreutils*",
+    "docker*", "moby*", "containerd*", "runc*", "podman*", "cri-o*",
+    "buildah*", "containers-common*", "kube*"
+)
 
 
-def check_result(before, packages):
-    after = snapshot()
+def version_locks(base):
+    # 不依赖插件是否已加载。也读取 versionlock.conf 指定的自定义列表。
+    try:
+        from configparser import RawConfigParser
+    except ImportError:
+        from ConfigParser import RawConfigParser
+    paths = set(("/etc/dnf/plugins", "/etc/yum/pluginconf.d", "/etc/dnf/pluginconf.d"))
+    extra = getattr(base.conf, "pluginconfpath", [])
+    if isinstance(extra, (str, type(u""))):
+        extra = extra.split(",")
+    paths.update(extra or [])
+    files = set()
+    for directory in paths:
+        filename = os.path.join(directory, "versionlock.conf")
+        files.add(os.path.join(directory, "versionlock.list"))
+        if not os.path.lexists(filename):
+            continue
+        config = RawConfigParser()
+        if not config.read(filename):
+            fail("Cannot read versionlock config: " + filename)
+        if config.has_option("main", "locklist"):
+            path = config.get("main", "locklist").strip()
+            if not os.path.isabs(path) or "$" in path or not os.path.isfile(path):
+                fail("Cannot verify versionlock list: " + path)
+            files.add(path)
+    locks = set()
+    for path in files:
+        if not os.path.lexists(path):
+            continue
+        with open(path) as handle:
+            for line in handle:
+                entry = line.split("#", 1)[0].strip().lstrip("!")
+                if entry:
+                    locks.add(re.sub(r"^[0-9]+:", "", entry))
+    return locks
+
+
+def is_locked(name, locks):
+    for pattern in locks:
+        # 支持 YUM 的 epoch:name 和 DNF 的 name-epoch:version 以及通配符。
+        if pattern.startswith(name + "-") or fnmatchcase(name, pattern):
+            return True
+        pieces = pattern.rsplit("-", 2)
+        if len(pieces) > 1 and fnmatchcase(name, pieces[0]):
+            return True
+    return False
+
+
+def yum_actions(base):
+    import yum.constants as c
+    groups = ([], [], [])
+    for member in base.tsInfo.getMembers():
+        state = member.output_state
+        if state in (c.TS_INSTALL, c.TS_TRUEINSTALL):
+            groups[0].append(member.po)
+        elif state == c.TS_UPDATE:
+            groups[1].append(member.po)
+        elif state == c.TS_UPDATED:
+            groups[2].append(member.po)
+        else:
+            fail("Forbidden YUM action: %s / %s" % (member.po, state))
+    return groups
+
+
+def dnf_actions(base):
+    import dnf.transaction as c
+    groups = ([], [], [])
+    for item in base.transaction:
+        if item.action == c.PKG_INSTALL:
+            groups[0].append(item.pkg)
+        elif item.action == c.PKG_UPGRADE:
+            groups[1].append(item.pkg)
+        elif item.action == c.PKG_UPGRADED:
+            groups[2].append(item.pkg)
+        else:
+            fail("Forbidden DNF action: %s / %s" % (item.pkg, item.action))
+    # remove_set 中只能出现已配对升级的旧版本。
+    if (fingerprint(groups[0] + groups[1]) != fingerprint(base.transaction.install_set)
+            or fingerprint(groups[2]) != fingerprint(base.transaction.remove_set)):
+        fail("DNF action sets are inconsistent.")
+    return groups
+
+
+def action_fingerprint(groups):
+    return tuple(fingerprint(group) for group in groups)
+
+
+def required_changes(base, packages, before):
+    # 从用户要补装的包出发，跟踪 RPM 的强依赖（包括带版本的能力）。
+    # 已有提供者能满足需求，或者本次有多个可选提供者时，不能据此放行升级。
+    incoming = dict((package_key(p), p) for p in packages)
+    reached = set(REQUESTED)
+    queue = [p for p in packages if p.name in reached]
+    while queue:
+        parent = queue.pop()
+        for req in parent.requires:
+            if MANAGER == "YUM":
+                if base.rpmdb.getProvides(*req):
+                    continue
+                choices = [p for p in packages if p.checkPrco("provides", req)]
+            else:
+                if str(req).startswith("("):
+                    continue
+                providers = set(package_key(p) for p in
+                                base.sack.query().filter(provides=req))
+                if any(key in before for key in providers):
+                    continue
+                choices = [incoming[key] for key in providers if key in incoming]
+            if len(choices) == 1 and choices[0].name not in reached:
+                reached.add(choices[0].name)
+                queue.append(choices[0])
+    return reached
+
+
+def plan_notice(text):
+    # fd 3 用于在 RPM 写入前向终端显示计划，详细日志另行保存。
+    os.write(3, (u"  [信息]  " + text + u"\n").encode("utf-8"))
+
+
+def check_plan(base, actions, before):
+    added, updates, retired = actions
+    packages = added + updates
+    old_names = collections.Counter()
+    for key, count in before.items():
+        old_names[key[0]] += count
+    if not added or not set(REQUESTED).issubset(set(p.name for p in added)):
+        fail("Requested packages must all be new installations.")
+    previous = dict((p.name, package_key(p)) for p in retired)
+    if (len(previous) != len(retired) or len(retired) != len(updates)
+            or set(previous) != set(p.name for p in updates)):
+        fail("Unpaired RPM update or removal.")
+    locks = version_locks(base)
+    protected = getattr(base.conf, "protected_packages", []) or []
+    if isinstance(protected, (str, type(u""))):
+        protected = re.split(r"[,\s]+", protected)
+    protected = PROTECTED + tuple(protected)
+    names = set()
     expected = before.copy()
     for package in packages:
-        expected[package_key(package)] += 1
-    removed = before - after
-    if removed:
-        fail("Existing RPM records changed or disappeared: " +
-             str(list(removed.keys())[:10]))
-    missing = expected - after
-    if missing:
-        fail("Planned packages were not installed: " +
-             str(list(missing.keys())[:10]))
-    unexpected = after - expected
-    if unexpected:
-        fail("Unexpected package changes detected: " +
-             str(list(unexpected.keys())[:10]))
+        key = package_key(package)
+        name, epoch, version, release, arch = key
+        source = package_source(package)
+        if name in names or arch not in (ARCH, "noarch"):
+            fail("Duplicate name or unexpected architecture: " + name)
+        names.add(name)
+        if (name in DOCKER_NAMES) != (source == DOCKER_REPO):
+            fail("Unexpected package source: %s / %s" % (name, source))
+        if is_locked(name, locks):
+            fail("Blocked by versionlock: " + name)
+        tags = re.findall(r"(?:^|[._+~])el([0-9]+)", release)
+        if any(tag != RELEASEVER for tag in tags):
+            fail("Cross-release package: " + str(package))
+        if name in previous:
+            old = previous[name]
+            if old_names[name] != 1 or before[old] != 1 or old[4] != arch:
+                fail("Installed RPM or architecture mismatch: " + name)
+            if any(fnmatchcase(name, pat) for pat in protected):
+                fail("Protected package: " + name)
+            oldtags = re.findall(r"(?:^|[._+~])el([0-9]+)", old[3])
+            if not tags or not oldtags or any(t != RELEASEVER for t in oldtags):
+                fail("Cannot verify current CentOS release: " + name)
+            if rpm.labelCompare(old[1:4], key[1:4]) >= 0:
+                fail("Downgrade or reinstall: " + name)
+            del expected[old]
+        elif name in old_names:
+            fail("Unexpected replacement or parallel install: " + name)
+        expected[key] += 1
+    if updates:
+        unproven = set(previous) - required_changes(base, packages, before)
+        if unproven:
+            fail("No mandatory dependency for: " + ", ".join(sorted(unproven)))
+    with open(PLAN_FILE, "w") as output:
+        for package in packages:
+            name = package.name
+            action = "upgrade" if name in previous else "install"
+            output.write("%s\t%s\t%s\t%s\n" % (
+                action, name, str(package), package_source(package)))
+            print("  %s %s [%s]" % (action, package, package_source(package)))
+            if action == "upgrade":
+                old = previous[name]
+                new = package_key(package)
+                change = "%s  %s:%s-%s -> %s:%s-%s" % (
+                    name, old[1], old[2], old[3], new[1], new[2], new[3])
+                print("  " + change)
+                plan_notice(u"必要依赖升级  " + change)
+    plan_notice(u"计划新增 %d 个软件包，升级 %d 个必要依赖。" %
+                (len(added), len(updates)))
+    sys.stdout.flush()
+    return expected, locks
 
 
-def check_database_unchanged(before):
+def check_result(expected):
+    after = snapshot()
+    if after != expected:
+        fail("RPM result differs from approved transaction. Missing: %s; unexpected: %s" %
+             (list((expected - after).keys())[:10], list((after - expected).keys())[:10]))
+
+
+def recheck(base, before, approved, current, locks):
     if snapshot() != before:
         fail("RPM database changed after transaction approval.")
+    if action_fingerprint(current) != approved or version_locks(base) != locks:
+        fail("RPM transaction or package locks changed before execution.")
+
 
 
 def key_callback(*args, **kwargs):
@@ -2137,18 +2558,10 @@ def yum_run():
         if result != 2:
             fail("YUM dependency resolution failed: " +
                  "; ".join(str(item) for item in messages))
-        allowed_actions = {
-            yum.constants.TS_INSTALL,
-            yum.constants.TS_TRUEINSTALL
-        }
-        packages = []
-        for member in base.tsInfo.getMembers():
-            if member.output_state not in allowed_actions:
-                fail("Forbidden YUM transaction action: %s / %s" %
-                     (member.po, member.output_state))
-            packages.append(member.po)
-        check_plan(packages, before)
-        approved = fingerprint(packages)
+        actions = yum_actions(base)
+        packages = actions[0] + actions[1]
+        expected, locks = check_plan(base, actions, before)
+        approved = action_fingerprint(actions)
         errors = base.downloadPkgs(packages)
         if errors:
             fail("RPM download failed: " + str(errors))
@@ -2163,20 +2576,13 @@ def yum_run():
             if result != 0:
                 fail("RPM signature verification failed: %s / %s" %
                      (package, message))
-        check_database_unchanged(before)
-        current = []
-        for member in base.tsInfo.getMembers():
-            if member.output_state not in allowed_actions:
-                fail("YUM action changed before execution.")
-            current.append(member.po)
-        if fingerprint(current) != approved:
-            fail("YUM transaction changed before execution.")
+        recheck(base, before, approved, yum_actions(base), locks)
         mark_committing()
         result = base.processTransaction()
         if hasattr(result, "return_code"):
             if result.return_code != 0:
                 fail("YUM transaction returned an error.")
-        check_result(before, packages)
+        check_result(expected)
         return 0
     finally:
         try:
@@ -2279,25 +2685,10 @@ def dnf_run():
             selected = max(native or candidates)
             base.package_install(selected, strict=True)
         base.resolve(allow_erasing=False)
-        items = list(base.transaction)
-        if not items:
-            fail("Empty DNF transaction.")
-        install_action = getattr(
-            dnf.transaction,
-            "PKG_INSTALL",
-            None
-        )
-        if install_action is None:
-            fail("Unsupported DNF transaction API.")
-        for item in items:
-            if item.action != install_action:
-                fail("Forbidden DNF transaction action: %s / %s" %
-                     (item.pkg, item.action))
-        if list(base.transaction.remove_set):
-            fail("DNF transaction contains package removals.")
-        packages = list(base.transaction.install_set)
-        check_plan(packages, before)
-        approved = fingerprint(packages)
+        actions = dnf_actions(base)
+        packages = actions[0] + actions[1]
+        expected, locks = check_plan(base, actions, before)
+        approved = action_fingerprint(actions)
         base.download_packages(packages)
         for package in packages:
             result, message = base.package_signature_check(
@@ -2314,15 +2705,7 @@ def dnf_run():
             if result != 0:
                 fail("RPM signature verification failed: %s / %s" %
                      (package, message))
-        check_database_unchanged(before)
-        for item in base.transaction:
-            if item.action != install_action:
-                fail("DNF transaction changed before execution.")
-        if list(base.transaction.remove_set):
-            fail("DNF removal detected before execution.")
-        current = list(base.transaction.install_set)
-        if fingerprint(current) != approved:
-            fail("DNF package selection changed before execution.")
+        recheck(base, before, approved, dnf_actions(base), locks)
         # DNF performs the RPM transaction using its native lock.
         # Do not create a second independent RPM database.
         mark_committing()
@@ -2331,7 +2714,7 @@ def dnf_run():
         for item in base.transaction:
             if item.state == libdnf.transaction.TransactionItemState_ERROR:
                 fail("DNF transaction failed: " + str(item))
-        check_result(before, packages)
+        check_result(expected)
         return 0
     finally:
         base.close()
@@ -2416,7 +2799,7 @@ rpm_refresh_metadata_after_404() {
 rpm_install_safe() {
     local packages=("$@")
     local output before after
-    local count package attempt
+    local count upgrades package attempt summary
     local rc=0
     (( $# > 0 )) || return 0
     (( !CHECK_ONLY )) ||
@@ -2432,7 +2815,11 @@ rpm_install_safe() {
     for attempt in 1 2; do
         rc=0
         rm -f -- "$WORK_DIR/rpm-plan" "$WORK_DIR/rpm-plan.commit"
-        rpm_helper install "${packages[@]}" > "$output" 2>&1 || rc=$?
+        if (( OPTIONAL )); then
+            rpm_helper install "${packages[@]}" 3>&4 > "$output" 2>&1 || rc=$?
+        else
+            rpm_helper install "${packages[@]}" 3>&1 > "$output" 2>&1 || rc=$?
+        fi
         cat "$output" >> "$LOG_FILE"
         if (( VERBOSE )); then cat "$output"; fi
         if (( rc == 0 )); then break; fi
@@ -2457,11 +2844,15 @@ rpm_install_safe() {
     done
     [[ -s "$WORK_DIR/rpm-plan" ]] ||
         die "未获得可验证的 RPM 安装计划。"
-    count="$(
-        awk 'END {print NR+0}' "$WORK_DIR/rpm-plan"
-    )"
-    (( count > 0 )) ||
-        die "RPM 安装事务为空。"
+    summary="$(awk -F '\t' '
+        NF!=4 || seen[$2]++ {exit 1}
+        $1=="install" {added++; next}
+        $1=="upgrade" {updated++; next}
+        {exit 1}
+        END {print added+0, updated+0}
+    ' "$WORK_DIR/rpm-plan")" || die "RPM 安装计划记录不完整。"
+    read -r count upgrades <<< "$summary"
+    (( count > 0 )) || die "RPM 安装事务为空。"
     IN_TRANSACTION=1
     for package in "${packages[@]}"; do
         pkg_installed "$package" ||
@@ -2483,8 +2874,9 @@ rpm_install_safe() {
     rm -f -- "$WORK_DIR/rpm-plan.commit"
     IN_TRANSACTION=0
     INSTALL_COUNT=$((INSTALL_COUNT + count))
+    UPGRADE_COUNT=$((UPGRADE_COUNT + upgrades))
     rm -f -- "$output"
-    ok "已安装 $count 个软件包，未发现新增依赖问题。"
+    ok "已新增 $count 个软件包，升级 $upgrades 个必要依赖，未发现新增依赖问题。"
 }
 
 # ── 统一安装入口 ──────────────────────────────────
@@ -2787,6 +3179,7 @@ persist_apt_docker_repo() {
 
     base="https://download.docker.com/linux/$OS_ID"
     # 直接查询系统 APT 启用的二进制源，不使用本次安装的临时源。
+    # shellcheck disable=SC2016  # $(URI) 由 apt-get 展开。
     if ! targets="$(apt-get indextargets --no-release-info --format '$(URI)' \
         'Identifier: Packages' 2>>"$LOG_FILE")"; then
         if (( OPTIONAL )); then
@@ -3500,7 +3893,7 @@ finish_optional() {
 
 try_buildx() {
     local previous_apt_dir="$APT_TEMP_DIR" count source status rpm_count source_warning repo_warning
-    local previous_install_count="$INSTALL_COUNT"
+    local previous_install_count="$INSTALL_COUNT" upgrades
     detect_docker_source
     if [[ "$DOCKER_SOURCE" == unknown ]]; then
         info "Docker 安装渠道未知，已跳过 Buildx 自动安装。"
@@ -3524,8 +3917,8 @@ try_buildx() {
         install_packages "${DOCKER_PACKAGES[@]}"
         persist_docker_repo
         if [[ "$DOCKER_SOURCE" == ce ]]; then SOURCE_MODE="$SOURCE_MODE + Docker CE"; fi
-        printf '%s\n' "$INSTALL_COUNT" "$SOURCE_MODE" "$RPM_AUDIT_COUNT" "$APT_DOCKER_SOURCE_WARNING" > "$WORK_DIR/buildx-result"
-    ) > "$WORK_DIR/buildx-output" 2>&1
+        printf '%s\n' "$INSTALL_COUNT" "$UPGRADE_COUNT" "$SOURCE_MODE" "$RPM_AUDIT_COUNT" "$APT_DOCKER_SOURCE_WARNING" > "$WORK_DIR/buildx-result"
+    ) 4>&1 > "$WORK_DIR/buildx-output" 2>&1
     cat "$WORK_DIR/buildx-output" >> "$LOG_FILE"
     if (( VERBOSE )); then cat "$WORK_DIR/buildx-output"; fi
     # 归档源写回发生在选包之前，即使随后跳过补装也要提示。
@@ -3545,11 +3938,12 @@ try_buildx() {
     esac
     case "$status" in
         done)
-            { read -r count && read -r source && read -r rpm_count && IFS= read -r source_warning; } < "$WORK_DIR/buildx-result" ||
+            { read -r count && read -r upgrades && read -r source && read -r rpm_count && IFS= read -r source_warning; } < "$WORK_DIR/buildx-result" ||
                 die "无法读取 Buildx 安装结果。"
-            [[ "$count" =~ ^[0-9]+$ && -n "$source" && "$rpm_count" =~ ^[0-9]+$ ]] ||
+            [[ "$count" =~ ^[0-9]+$ && "$upgrades" =~ ^[0-9]+$ && -n "$source" && "$rpm_count" =~ ^[0-9]+$ ]] ||
                 die "无法确认 Buildx 安装结果。"
             INSTALL_COUNT="$count"
+            UPGRADE_COUNT="$upgrades"
             SOURCE_MODE="$source"
             RPM_AUDIT_COUNT="$rpm_count"
             APT_DOCKER_SOURCE_WARNING="$source_warning"
@@ -3726,6 +4120,9 @@ show_result() {
     esac
     if (( !CHECK_ONLY )); then
         ui_field "新增软件包" "$INSTALL_COUNT 个"
+        if (( UPGRADE_COUNT )); then
+            ui_field "升级软件包" "$UPGRADE_COUNT 个（必要依赖）"
+        fi
         if (( DOCKER_FRESH )); then
             ui_field "开机启动" "已启用"
         elif (( DOCKER_STARTED )); then
