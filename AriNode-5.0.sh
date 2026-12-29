@@ -230,7 +230,7 @@ check_manager_config_file() {
     owner="$(stat -c '%u' -- "$file" 2>/dev/null)" || return 1
     mode="$(stat -c '%a' -- "$file" 2>/dev/null)" || return 1
     if [[ "$owner" != 0 || ! "$mode" =~ ^[0-7]{3,4}$ || "$(stat -c '%h' -- "$file")" != 1 ]] || (( (8#$mode & 07177) != 0 )); then
-        red "管理器配置必须由 root 所有且权限不宽于 600：$file"
+        red "管理器配置须归 root 所有，权限不得宽于 600，且不能有其他硬链接。"$'\n'"  文件      $file"
         return 1
     fi
 }
@@ -312,15 +312,15 @@ check_backend_version() {
     anctl_version="$(timeout --kill-after=3s 15s "$ANCTL_BIN" version 2>/dev/null)" || return 1
     if [[ ! "$version_line" =~ ^AriNode[[:space:]][^[:space:]]+([[:space:]]|$) ]]; then
         red "无法识别 AriNode 主程序版本。"
-        echo "AriNode：${version_line:-无法读取版本}"
-        echo "anctl：${anctl_version:-无法读取版本}"
+        echo "  AriNode  ${version_line:-无法读取版本}"
+        echo "  anctl    ${anctl_version:-无法读取版本}"
         return 1
     fi
     if [[ "$anctl_version" != "$version_line" ]]; then
         red "AriNode 主程序与 anctl 版本不一致。"
-        echo "AriNode：${version_line:-无法读取版本}"
-        echo "anctl：${anctl_version:-无法读取版本}"
-        echo "请通过官方升级命令修复二进制版本不一致后再使用证书和 DNS 管理。"
+        echo "  AriNode  ${version_line:-无法读取版本}"
+        echo "  anctl    ${anctl_version:-无法读取版本}"
+        echo "  请先用官方升级命令修复版本差异，再管理证书和 DNS。"
         return 1
     fi
     return 0
@@ -328,7 +328,7 @@ check_backend_version() {
 
 require_interactive_tty() {
     if [[ ! -t 0 ]] || ! ( : </dev/tty >/dev/tty ) 2>/dev/null; then
-        red "此操作需要交互式终端（/dev/tty）；请直接在 SSH/终端会话中运行，不要使用无终端管道、CI 或 nohup。"
+        red "此操作需要交互式终端（/dev/tty）。"$'\n'"  请直接在 SSH 或本机终端运行，避免无终端管道、CI 或 nohup。"
         return 1
     fi
 }
@@ -404,10 +404,10 @@ install_manager_command() {
         fi
         rm -rf -- "$saved"
     else
-        red "无法从当前执行方式复制管理脚本。请先将脚本保存到本地，再运行 bash AriNode-5.0.sh"
+        red "当前运行方式无法复制管理脚本。"$'\n'"  请先保存到本地，再运行 bash AriNode-5.0.sh"
         return 1
     fi
-    green "管理命令安装成功。"
+    green "  管理命令已安装。"
 }
 
 # -------------------- Xboard 协议 / TLS / 证书配置 --------------------
@@ -928,7 +928,7 @@ def tls_info(node, data, cfg):
     if protocol == 'vmess' and allow_insecure:
         # Xboard General::buildVmess() emits tls + SNI, but not allowInsecure.
         # Do not let AriNode auto-select a self-signed certificate for this subscription.
-        print('  注意：Xboard 官方 VMess 订阅不下发 allowInsecure；将按严格证书校验处理，要求受信任证书。')
+        print('  注意  Xboard 官方 VMess 订阅不下发 allowInsecure。\n        客户端会严格校验，请使用受信任的证书。')
         allow_insecure = False
     version = settings.get('version', data.get('version'))
     if version in ('', None): version = None
@@ -1144,7 +1144,7 @@ def panel_cert_status(node_id, cert, mode, allow_insecure, server_name='', verif
         )
 
     if mode == 'none':
-        print('  Xboard 明确未提供面板证书；按 AriNode 源码行为保留本地 CertConfig，接下来由管理脚本配置本地证书。')
+        print('  面板未提供证书，将保留本地 CertConfig。\n  接下来请配置本地证书。')
         return False
 
     if mode not in ('http', 'dns', 'self', 'file', 'content', 'auto'):
@@ -1156,7 +1156,7 @@ def panel_cert_status(node_id, cert, mode, allow_insecure, server_name='', verif
         # AriNode node.prepareNodeOptions ignores panel cert_mode=auto and keeps
         # the local Options.CertConfig. Therefore continue to validate the local
         # CertConfig; allow_insecure alone does not prove a certificate exists.
-        print('  Xboard cert_mode=auto：AriNode 保留本地 CertConfig；继续检查本地证书模式，不能仅凭 allow_insecure 推断已配置证书。')
+        print('  面板使用 cert_mode=auto，将保留并检查本地 CertConfig。\n  仅凭 allow_insecure 无法确认是否已配置证书。')
         return False
 
     domain = str(
@@ -1248,7 +1248,7 @@ def panel_cert_status(node_id, cert, mode, allow_insecure, server_name='', verif
 
     elif mode == 'self':
         if not allow_insecure:
-            print('  警告：面板 self 模式生成自签证书；严格校验客户端必须预先信任该证书，否则 TLS 连接会失败。')
+            print('  警告  面板 self 模式生成自签名证书。\n        严格校验的客户端须提前信任该证书，否则 TLS 连接会失败。')
         if cert_file and key_file:
             cp, kp = resolve_arinode_path(cert_file), resolve_arinode_path(key_file)
             if cp.exists() != kp.exists():
@@ -1291,9 +1291,9 @@ def panel_cert_status(node_id, cert, mode, allow_insecure, server_name='', verif
             check_lego_dns(provider,dns_env)
 
     print(
-        f'  面板证书配置已通过 AriNode 兼容性检查：{mode}'
-        + (f'，域名：{domain}' if domain else '')
-        + ('（证书路径由 AriNode 自动生成）' if mode in ('http', 'dns', 'self') and not cert_file else '')
+        f'  面板证书  {mode}（已通过 AriNode 兼容性检查）'
+        + (f'\n  证书域名  {domain}' if domain else '')
+        + ('\n  证书路径  由 AriNode 自动生成' if mode in ('http', 'dns', 'self') and not cert_file else '')
     )
     return True
 
@@ -1405,7 +1405,7 @@ def configure_one(node, data, info, cfg, previous_domain=""):
         core_changed = True
     if not need:
         if panel_mode not in ('','none','auto') or panel_cert.get('cert_content') or panel_cert.get('cert_file'):
-            print('警告：该入站无需普通证书，AriNode 会忽略面板证书字段。请核对面板。',file=sys.stderr)
+            print('  警告  该入站无需普通证书，AriNode 会忽略面板证书字段。\n        请核对面板中的证书设置。',file=sys.stderr)
         print()
         return detach_stale_file_cert(options) or core_changed
 
@@ -1426,8 +1426,8 @@ def configure_one(node, data, info, cfg, previous_domain=""):
         print('  已选择替换不兼容的 VMess self 证书配置。')
         force_reconfigure = True
     if not force_reconfigure and existing_mode in ('file', 'http', 'dns', 'self'):
-        prompt = (f'  已有本地证书模式 {existing_mode}，首次初始化可保留。\n  是否重新配置？[y/N]： '
-                  if run_mode == 'initial' else f'  已有本地证书模式 {existing_mode}，是否重新配置？[y/N]： ')
+        prompt = (f'  本地证书  {existing_mode}（首次初始化可保留）\n  是否重新配置？[y/N]： '
+                  if run_mode == 'initial' else f'  本地证书  {existing_mode}\n  是否重新配置？[y/N]： ')
         if ask(prompt, 'n').lower() not in ('y', 'yes'):
             existing_domain = str(existing.get('CertDomain') or existing.get('cert_domain') or '').strip()
             expected_name = verify_name or server_name
@@ -1482,10 +1482,10 @@ def configure_one(node, data, info, cfg, previous_domain=""):
                         core_changed=True
             print(f'  已保留原证书设置（{existing_mode}）。')
             return core_changed
-        print(f'  已选择重新配置；当前 CertConfig={existing_mode} 将由本次新配置替换。')
+        print(f'  将用新设置替换当前证书配置（CertConfig={existing_mode}）。')
     elif existing_mode == 'auto' and allow_insecure:
         if run_mode == 'initial':
-            print('  首次初始化检测到 CertConfig=auto 且面板允许自签；保留 AriNode auto 模式。')
+            print('  首次初始化时，面板允许自签，保留 CertConfig=auto。')
             return core_changed
         if ask('  当前为 auto 模式，面板允许自签。\n  是否改为显式证书？[y/N]： ', 'n').lower() not in ('y', 'yes'):
             print('  保留 AriNode auto 自签模式。')
@@ -1500,25 +1500,25 @@ def configure_one(node, data, info, cfg, previous_domain=""):
         print(ui_tint('  请使用客户端信任的证书。','33'))
         choices = '1-4'
     else:
-        print(ui_tint('  提示  面板允许跳过校验，可选 0 保留 auto 自签模式。','36'))
+        print(ui_tint('  提示  面板允许跳过校验，可选 0 保留 auto 自签模式。','33'))
         choices = '0-4'
     print()
     ui_heading("证书方式")
     ui_item(1, "HTTP-01 自动申请")
-    print("      域名须指向本机，公网 TCP 80 须直达或转发至验证端口。")
+    print("      域名须指向本机。公网 TCP 80 须直达\n      或转发至本机验证端口。")
     ui_item(2, "DNS-01 自动申请")
     print("      需要 DNS 服务商的 API 凭据，无需开放 80 端口。")
     ui_item(3, "自签名证书")
-    print("      VMess 请选 1、2 或 4。" if protocol=="vmess" else
+    print("      VMess 不能使用自签名证书，请选 1、2 或 4。" if protocol=="vmess" else
           "      严格校验时，客户端需提前信任此证书。")
     ui_item(4, "使用已有证书和私钥")
     print("      请填写证书和私钥的绝对路径。")
     if allow_insecure:
         ui_item(0, "保留 auto 模式，由 AriNode 生成自签名证书")
     while True:
-        choice = ask('  请选择证书方式 [1]：', '1')
+        choice = ask('\n  请选择证书方式 [1]： ', '1')
         if choice in ('1', '2') and server_name and is_ip_name(default_domain):
-            print('  面板 SNI 为 IP。请使用已有 IP 证书，或将 SNI 改为域名后再申请。')
+            print('  面板 SNI 是 IP 地址。请选 4 使用已有 IP 证书，\n  或先把 SNI 改为域名再申请。')
             continue
         break
     if choice == '0':
@@ -1532,7 +1532,7 @@ def configure_one(node, data, info, cfg, previous_domain=""):
 
     expected_name = default_domain
     if choice in ('1', '2') and is_ip_name(default_domain):
-        print('  面板只返回了 IP。请手动填写域名，并确认客户端使用该域名作为 SNI。')
+        print('  面板只返回了 IP 地址。请手动填写域名，\n  并确认客户端将该域名用作 SNI。')
         expected_name = default_domain = ''
     if not default_domain and previous_domain:
         default_domain=previous_domain
@@ -1540,15 +1540,15 @@ def configure_one(node, data, info, cfg, previous_domain=""):
     if not default_domain:
         print(ui_tint("  未识别到可用域名。请手动输入，或在面板设置 SNI。","33"))
     while True:
-        domain = ask(f'  请输入节点 {node_id} 的证书域名 [{default_domain or "必填"}]：', default_domain)
+        domain = ask(f'  请输入节点 {node_id} 的证书域名 [{default_domain or "必填"}]： ', default_domain)
         if not domain:
             print('  证书域名不能为空，请重新输入。按 Ctrl+C 可取消。')
             continue
         if not valid_domain(domain, allow_wildcard=(choice in ('2', '3', '4')), allow_ip=(choice in ('3', '4'))):
-            print('  域名无效。HTTP-01 不支持 IP 或通配符，DNS-01 不支持 IP。请重新输入。')
+            print('  域名无效，请重新输入。\n  HTTP-01 不支持 IP 或通配符，DNS-01 不支持 IP。')
             continue
         if expected_name and not domain_covers(domain, expected_name):
-            print(f'  证书域名未覆盖客户端校验名称 {expected_name}，请重新输入。')
+            print(f'  证书域名未覆盖客户端校验名称，请重新输入。\n  校验名称  {expected_name}')
             continue
         break
     if choice == '3' and not allow_insecure:
@@ -1557,7 +1557,7 @@ def configure_one(node, data, info, cfg, previous_domain=""):
             raise RuntimeError('当前 AriNode 本地 CertMode=self 生成器将 IP 写入 DNS SAN；严格校验客户端无法按 IP SAN 验证。请改用已有证书（file）或受信任的域名证书。')
         except ValueError:
             pass
-        print('  注意：客户端严格校验自签证书；请确保客户端预先信任该自签证书及其 SAN。')
+        print('  注意  客户端会严格校验证书。\n        请核对证书的 SAN，并让客户端提前信任该证书。')
 
     # Build a clean CertConfig for the selected mode. Preserve only the
     # explicit SNI policy flag; do not carry stale HTTP/DNS/email fields
@@ -1594,10 +1594,10 @@ def configure_one(node, data, info, cfg, previous_domain=""):
     cert_cfg['KeyFile'] = str(key_path)
 
     if choice == '1':
-        port = ask('  HTTP-01 本机监听端口 [80]：', '80')
+        port = ask('  HTTP-01 本机监听端口 [80]： ', '80')
         if not port.isdigit() or not 1 <= int(port) <= 65535:
             raise RuntimeError('HTTP-01 端口必须是 1–65535')
-        email = ask('  ACME 通知邮箱（可留空）：', '')
+        email = ask('  ACME 通知邮箱（可留空）： ', '')
         cert_cfg.update({'CertMode': 'http', 'HTTPPort': int(port)})
         if email:
             cert_cfg['Email'] = email
@@ -1612,33 +1612,33 @@ def configure_one(node, data, info, cfg, previous_domain=""):
         except (OSError,subprocess.TimeoutExpired):
             print("  域名或端口预检未完成，请在申请前核对。",file=sys.stderr)
     elif choice == '2':
-        email = ask('  ACME 通知邮箱（可留空）：', '')
+        email = ask('  ACME 通知邮箱（可留空）： ', '')
         ui_heading("DNS 服务商")
         ui_item(1, "Cloudflare")
         ui_item(2, "AliDNS")
         ui_item(3, "其他服务商（手动输入环境变量）")
-        provider_choice = ask('  请选择 [1]：', '1')
+        provider_choice = ask('\n  请选择 DNS 服务商 [1]： ', '1')
         if provider_choice == '1':
             provider = 'cloudflare'
-            dns_env = {'CLOUDFLARE_DNS_API_TOKEN': ask_secret('  Cloudflare API Token：')}
+            dns_env = {'CLOUDFLARE_DNS_API_TOKEN': ask_secret('  Cloudflare API Token（输入时不显示）： ')}
         elif provider_choice == '2':
             provider = 'alidns'
             dns_env = {
-                'ALICLOUD_ACCESS_KEY_ID': ask_secret('  AliDNS AccessKey ID：'),
-                'ALICLOUD_ACCESS_KEY_SECRET': ask_secret('  AliDNS AccessKey Secret：')
+                'ALICLOUD_ACCESS_KEY_ID': ask_secret('  AliDNS AccessKey ID（输入时不显示）： '),
+                'ALICLOUD_ACCESS_KEY_SECRET': ask_secret('  AliDNS AccessKey Secret（输入时不显示）： ')
             }
         elif provider_choice == '3':
-            provider = ask('  DNS Provider 名称：', '').strip().lower()
+            provider = ask('  DNS 服务商名称（Provider）： ', '').strip().lower()
             if not provider or not re.fullmatch(r'[A-Za-z0-9_-]+', provider):
                 raise RuntimeError('DNS Provider 名称无效')
             dns_env = {}
             print('  每行输入 KEY=VALUE，输入时不显示，空行结束。')
             while True:
-                line = ask_secret('  DNS 环境变量：')
+                line = ask_secret('  DNS 环境变量： ')
                 if not line:
                     break
                 if '=' not in line:
-                    print('  格式错误，应为 KEY=VALUE')
+                    print('  格式错误，请按 KEY=VALUE 重新输入。')
                     continue
                 key, value = line.split('=', 1)
                 key = key.strip()
@@ -1658,11 +1658,11 @@ def configure_one(node, data, info, cfg, previous_domain=""):
         if protocol == 'vmess':
             raise RuntimeError('Xboard 官方 VMess 订阅不下发 allowInsecure；不能为 VMess 选择自签证书，请使用受信任证书。')
         if not allow_insecure:
-            print('  警告：自签证书不受公共 CA 信任；除非客户端已手动信任该证书，否则严格校验会失败。')
+            print('  警告  自签名证书不受公共 CA 信任。\n        客户端未手动信任该证书时，严格校验会失败。')
         cert_cfg['CertMode'] = 'self'
     elif choice == '4':
-        source_cert = pathlib.Path(ask('  已有证书 fullchain.pem 路径：', ''))
-        source_key = pathlib.Path(ask('  已有私钥 privkey.pem 路径：', ''))
+        source_cert = pathlib.Path(ask('  证书绝对路径（fullchain.pem）： ', ''))
+        source_key = pathlib.Path(ask('  私钥绝对路径（privkey.pem）： ', ''))
         if not source_cert.is_absolute() or not source_key.is_absolute() or not source_cert.is_file() or not source_key.is_file():
             raise RuntimeError('请填写存在的证书和私钥绝对路径')
         temp_cert = target / '.fullchain.pending'
@@ -1693,7 +1693,7 @@ def configure_one(node, data, info, cfg, previous_domain=""):
     options['CertConfig'] = cert_cfg
     print(ui_tint(f'  节点 {node_id} 的证书设置已记录。','32'))
     if cert_cfg.get('CertMode') in ('http','dns'):
-        print('  节点启动时将申请证书。')
+        print('  节点启动时才会申请证书。')
     print()
     return True
 
@@ -1813,10 +1813,10 @@ def main():
 try:
     main()
 except KeyboardInterrupt:
-    print('\n用户取消。', file=sys.stderr)
+    print('\n  已取消本次证书配置。', file=sys.stderr)
     sys.exit(130)
 except Exception as exc:
-    print('证书配置失败：' + str(exc), file=sys.stderr)
+    print('  协议或 TLS 证书配置失败：' + str(exc), file=sys.stderr)
     sys.exit(1)
 PY_TLS_SETUP
 }
@@ -2396,7 +2396,7 @@ _install_arinode_impl() {
 
     echo
     ui_heading "AriNode 安装 / 初始化"
-    ui_note 36 "来源" "下载官方正式版并校验 SHA-256。"
+    ui_note 36 "来源" "下载 linux/${arch} 官方正式版并校验 SHA-256。"
 
     mkdir -p "$CONFIG_DIR" && chmod 700 "$CONFIG_DIR" || return 1
 
@@ -2422,9 +2422,9 @@ _install_arinode_impl() {
             echo
             ui_heading "检测到有效的节点配置"
             ui_item 1 "保留现有配置，仅安装或更新 AriNode"
-            ui_item 2 "重新生成节点配置"
+            ui_item 2 "重新生成节点配置（将替换现有配置）"
             echo
-            read -e -r -p "  请选择 [1]： " config_choice || return 1
+            read -e -r -p "  请选择配置处理方式 [1]： " config_choice || return 1
             config_choice="${config_choice:-1}"
             case "$config_choice" in
                 1)
@@ -2443,17 +2443,17 @@ _install_arinode_impl() {
             ;;
         1)
             config_mode="new"
-            blue "  未检测到有效配置，进入节点配置向导。"
+            blue "  尚未检测到有效配置。下载并校验程序后，将进入配置向导。"
             ;;
         *)
-            red "现有 config.json 含未完成设置或格式异常。为避免覆盖现有数据，已停止初始化。"
-            red "请先检查配置文件，或确认后手动移走该文件再重新初始化。"
+            red "config.json 设置不完整或格式异常，已停止初始化。"
+            red "请先检查并备份原文件。确认后可手动移走，再重新初始化。"
             return 1
             ;;
     esac
 
 
-    blue "  正在查询 AriNode 最新正式版……"
+    blue $'\n'"  正在查询 AriNode 最新正式版……"
     release_api_json="${staging}/latest-release.json"
     curl -q --fail --silent --show-error --location --retry 3 --connect-timeout 15 --max-time 45 --max-filesize 4194304 \
         --proto '=https' --proto-redir '=https' \
@@ -2461,7 +2461,7 @@ _install_arinode_impl() {
         -H 'X-GitHub-Api-Version: 2022-11-28' \
         -H 'User-Agent: AriNode-Manager/5.0' \
         "$RELEASE_API_URL" -o "$release_api_json" || {
-        red "无法获取 GitHub 最新正式 Release 信息；未安装任何文件。"; return 1;
+        red "无法从 GitHub 获取最新正式版信息，未安装任何文件。"; return 1;
     }
     if ! python3 -I - "$release_api_json" "$REPO" "$asset" <<'PY_LATEST_RELEASE' > "${staging}/release-info"
 import json, sys, urllib.parse
@@ -2546,7 +2546,7 @@ PY_LATEST_RELEASE
     latest_release_tag="${release_info[0]}"
     sha256_download_url="${release_info[1]}"
     archive_download_url="${release_info[2]}"
-    ui_field "正式版本" "$latest_release_tag" 1
+    ui_field "官方版本" "$latest_release_tag" 1
 
     blue "  正在下载 AriNode（${arch}）及校验文件……"
     curl -q --fail --silent --show-error --location --retry 3 --connect-timeout 15 --max-time 600 --retry-max-time 900 --max-filesize 4194304 \
@@ -2562,11 +2562,11 @@ PY_LATEST_RELEASE
 
     expected="$(awk -v name="$asset" '{ file=$2; sub(/^\*/, "", file); if (file == name) { print tolower($1) } }' "${staging}/SHA256SUMS")" || { red "无法读取 Release 校验文件。"; return 1; }
     [[ "$expected" =~ ^[[:xdigit:]]{64}$ ]] || {
-        red "Release 中没有有效的 ${asset} SHA256。"; return 1;
+        red "校验清单中没有有效的 SHA-256 值：${asset}"; return 1;
     }
     actual="$(sha256sum "${staging}/${asset}")" || return 1
     [[ "${actual%% *}" == "$expected" ]] || {
-        red "AriNode Release SHA256 校验失败，未安装任何文件。"; return 1;
+        red "AriNode 安装包未通过 SHA-256 校验，未安装任何文件。"; return 1;
     }
     green "  SHA-256 校验通过。"
 
@@ -2643,7 +2643,7 @@ PY_ARCHIVE_EXTRACT
 
         echo
         ui_heading "自定义 DNS 解锁 IP"
-        ui_note 36 "提示" "按回车设置自定义 DNS，输入 n 使用系统 DNS。"
+        ui_note 36 "提示" "回车后填写 DNS 解锁 IP，可用 IPv4 或 IPv6。" "输入 n 使用系统 DNS。"
         echo
         local dns_default
         dns_default="$(ari_dns_input ip "$staging/before/config.json" "$staging/before" 2>/dev/null)" || dns_default=""
@@ -2665,14 +2665,14 @@ PY_DNS_IP_CHECK
                 ;;
             [Nn]|[Nn][Oo])
                 dns_choice="n"
-                ui_field "DNS 配置" "使用系统 DNS" 36
+                ui_field "所选方式" "使用系统 DNS" 36
                 ;;
             *) red "请输入 y 或 n，直接回车默认启用自定义 DNS。"; return 1 ;;
         esac
 
         echo
         ui_heading "Xboard 面板及节点配置"
-        read -e -r -p "  请输入面板地址：" panel_url || return 1
+        read -e -r -p "  面板地址（http:// 或 https://）： " panel_url || return 1
         [[ -n "$panel_url" ]] || { red "面板地址不能为空。"; return 1; }
         [[ "$panel_url" =~ ^https?://[^[:space:]]+$ ]] || {
             red "面板地址格式无效，必须以 http:// 或 https:// 开头。"; return 1;
@@ -2682,13 +2682,13 @@ import sys,urllib.parse
 try:
     v=sys.argv[1]; u=urllib.parse.urlsplit(v)
     if any(ord(c)<33 or ord(c)==127 for c in v) or u.scheme not in ("http","https") or not u.hostname or u.netloc.endswith(":") or chr(92) in v or u.username is not None or u.password is not None or "?" in v or "#" in v or (u.port is not None and not 1<=u.port<=65535): raise ValueError()
-except ValueError: sys.exit("面板地址无效")
+except ValueError: sys.exit("面板地址无效。请核对主机名、端口，并移除账号、查询参数和片段。")
 PY_PANEL_URL
         while [[ "$panel_url" == */ ]]; do panel_url="${panel_url%/}"; done
         read -r -p "  请输入面板 Token：" panel_token || return 1
         echo
         [[ -n "$panel_token" ]] || { red "面板 Token 不能为空，已取消配置生成。"; return 1; }
-        read -e -r -p "  请输入节点数量 [1]： " node_count || return 1
+        read -e -r -p "  请输入节点数量（1–30）[1]： " node_count || return 1
         node_count="${node_count:-1}"
         [[ "$node_count" =~ ^[1-9][0-9]?$ ]] && ((node_count <= 30)) || {
             red "节点数量必须是 1–30 之间的整数。"; return 1;
@@ -2696,8 +2696,8 @@ PY_PANEL_URL
 
         local -A seen_node_ids=()
         for ((node_index=1; node_index<=node_count; node_index++)); do
-            read -e -r -p "  请输入第 ${node_index} 个节点 ID：" node_id || return 1
-            valid_node_id "$node_id" || { red "节点 ID 必须是正整数。"; return 1; }
+            read -e -r -p "  请输入第 ${node_index} 个节点 ID： " node_id || return 1
+            valid_node_id "$node_id" || { red "节点 ID 必须为 1–9223372036854775807 的整数，不能以 0 开头。"; return 1; }
             [[ -z "${seen_node_ids[$node_id]+x}" ]] || { red "节点 ID ${node_id} 重复，请重新执行配置。"; return 1; }
             seen_node_ids[$node_id]=1
 
@@ -2808,7 +2808,7 @@ for candidate in xboard_candidates:
     except Exception as exc:
         raise SystemExit('节点查询异常：'+type(exc).__name__)
 summary='；'.join(errors[:3])
-raise SystemExit('无法自动识别节点协议。仅使用普通节点 UniProxy v1 接口查询；没有根据节点 ID 猜测协议。请检查 server token、节点 ID 和 Xboard API。'+((' 接口错误摘要：'+summary) if summary else ''))
+raise SystemExit('无法自动识别节点协议。\n  仅查询普通节点 UniProxy v1 接口，不根据节点 ID 猜测协议。\n  请检查 server token、节点 ID 和 Xboard API。'+((' 接口错误摘要：'+summary) if summary else ''))
 PY_NODE_QUERY
 )" || { red "节点 ${node_id} 查询失败或超时，已停止生成配置。"; return 1; }
             node_protocol="${node_result%%|*}"
@@ -2837,7 +2837,7 @@ PY_NODE_QUERY
 
 
         config_stage="${staging}/config.json"
-        blue "  正在通过 AriNode CLI 生成 config.json……"
+        blue $'\n'"  正在通过 AriNode CLI 生成 config.json……"
         if ! ARINODE_PANEL_TOKEN="$panel_token" timeout --foreground --kill-after=5s 180s "${staging}/anctl" init \
             --core "$core_type" --panel "$panel_url" "${init_args[@]}" --output "$config_stage"; then
             red "anctl init 配置生成失败。原配置未修改，服务未重启。"
@@ -3018,7 +3018,7 @@ PY_MERGE_NODE_CERTS
 
     if [[ "$config_mode" == new ]]; then
         prepare_install_config "$staging" || { red "  配置预检失败，原配置和服务未改动。"; return 1; }
-        green "  节点配置生成完成。"
+        green "  节点配置已生成，预检通过。"
     else
         local prepared="$staging/prepared" saved_file
         mkdir -m 700 "$prepared" || return 1
@@ -3031,7 +3031,7 @@ PY_MERGE_NODE_CERTS
         check_local_references "$prepared/config.json" "$CONFIG_DIR" || return 1
     fi
     echo
-    ui_heading "配置已就绪，正在启动节点"
+    ui_heading "安装程序并启动节点"
     ui_field "配置文件" "${CONFIG}"
     ui_field "运行方式" "systemd"
     # 初始化完成后自动启动并执行健康检查；不再让用户重复确认。
@@ -3171,7 +3171,7 @@ PY_MERGE_NODE_CERTS
 
     install_rollback() {
         trap '' INT TERM HUP
-        red "安装事务失败，开始回滚。"
+        red "安装失败，正在回滚本次修改……"
         local load_state
         # 避免在回滚中停用或重新加载外部新建的同名单元。
         if ((service_created)); then
@@ -3210,12 +3210,12 @@ PY_MERGE_NODE_CERTS
             # Rollback copies are still inside staging. Do not let the EXIT trap
             # delete the only remaining recovery material when rollback failed.
             trap - EXIT
-            red "严重：回滚有步骤失败。临时恢复材料已保留：${staging}"
+            red "严重：部分回滚步骤失败。"$'\n'"  已保留恢复材料：${staging}"
             red "请先人工检查并恢复文件及 systemd 状态，再手动清理该目录。"
         else
-            red "本次安装已回滚，原有文件已恢复。"
+            red "安装未完成，已回滚并恢复原有文件。"
         fi
-        red "日志检查：journalctl -u ${SERVICE} -n 100 --no-pager"
+        red "  查看日志  journalctl -u ${SERVICE} -n 100 --no-pager"
         return 1
     }
     trap 'install_rollback || true; exit 130' INT TERM HUP
@@ -3313,7 +3313,7 @@ UNIT
                 wait_service_stable "" || install_rc=$?
                 if ((install_rc)); then
                     install_reason="$(service_failure_reason start 0 "" "$install_rc" "$install_since")"
-                    red "启动失败。$install_reason"
+                    red "节点启动检查未通过：$install_reason"
                     tx_failed=1
                 fi
             fi
@@ -3333,7 +3333,7 @@ UNIT
     unset -f ari_tx_restore
     # ---------------- 安全安装事务结束 ----------------
 
-    green "  AriNode 已启动，服务和节点状态检查通过。"
+    green $'\n'"  AriNode 已启动，服务和节点状态检查通过。"
     ui_field "打开菜单" "ari-node" "1;36"
     ui_field "核心命令" "arinode"
     ui_field "后端版本" "${release_version}"
@@ -3354,7 +3354,7 @@ PY_INSTALLED_CORES
     ui_field "配置文件" "${CONFIG}"
     ui_field "系统服务" "${SERVICE}"
     if [[ "$config_mode" == new && "$dns_choice" != y ]]; then
-        blue "  本次未启用自定义 DNS。"
+        blue "  DNS 配置  未启用自定义 DNS"
     fi
     return 0
 }
@@ -3667,7 +3667,7 @@ try:
     if discovered and not discovered.issubset({(h,i,m) for h,t,i,m in actual}): raise SystemExit(22)
     if not wanted and not allow_wait: raise ValueError('no configured nodes')
     if data.get('status')!=('running' if nodes else 'waiting'): raise SystemExit(23)
-    if not nodes: print('状态 API 可用，当前等待机器发现/空节点；未验证实际节点流量。')
+    if not nodes: print('  状态 API 可用，当前没有节点，可能仍在等待机器发现。\n  尚未验证实际节点流量。')
 except urllib.error.HTTPError as exc:
     raise SystemExit(24 if exc.code in (401,403) else 25)
 except (urllib.error.URLError, TimeoutError, ConnectionError):
@@ -3708,7 +3708,7 @@ wait_service_stable() {
         if ((stable>=4 && ready_rc!=0)); then return "$ready_rc"; fi
         return 1
     fi
-    red "AriNode 进程或节点未通过状态 API 核验。请检查本机回环状态 API、监听端口占用、证书及面板同步。"
+    red "AriNode 进程或节点未通过状态 API 核验。"$'\n'"  请检查本机回环状态 API、端口占用、证书及面板同步。"
     return 1
 }
 
@@ -3722,7 +3722,7 @@ abort_config_transaction() {
                 rm -rf -- "$dir"
                 red "操作中断，已撤销本次文件修改，服务未重启。"
             else
-                red "操作中断，文件未能完全恢复。请核查 $dir 中的恢复材料。"
+                red "操作中断，文件未能完全恢复。"$'\n'"  请检查恢复材料：$dir"
             fi
             exit 130
         fi
@@ -3733,7 +3733,7 @@ abort_config_transaction() {
                 rm -rf -- "$dir"; red "操作中断，原配置已恢复。"; exit 130
             fi
         fi
-        red "操作中断；自动回滚未完成，恢复材料：$dir"
+        red "操作中断，自动回滚未完成。"$'\n'"  恢复材料：$dir"
     fi
     exit 130
 }
@@ -3753,7 +3753,7 @@ restart_with_transaction() {
             elif [[ -f "$dir/$base.absent" && ! -e "$path" && ! -L "$path" ]]; then
                 continue
             fi
-            red "重启前发现外部配置修改或文件无法核验，未重启。恢复材料位于 $dir"
+            red "配置被外部修改或文件无法核验，未重启服务。"$'\n'"  恢复材料：$dir"
             return 1
         done
     fi
@@ -3763,19 +3763,19 @@ restart_with_transaction() {
             rm -rf -- "$dir"
             red "无法写入重启记录，已撤销本次修改，服务未重启。"
         else
-            red "无法写入重启记录，未重启服务，恢复材料保留在：$dir"
+            red "无法写入重启记录，服务未重启。"$'\n'"  恢复材料：$dir"
         fi
         return 1
     fi
     if systemctl restart "$SERVICE" && wait_service_stable; then
         rm -rf -- "$dir"
-        green "配置已保存，AriNode 已重启。"
+        green "  配置已保存。AriNode 已重启并通过状态检查。"
         return 0
     fi
     red "重启失败，正在恢复操作前的临时配置快照……"
     local rollback_failed=0 service_restore_failed=0
     if ! guarded_rollback_ok "$dir" "$@"; then red "配置被外部修改，未停止服务；恢复材料：$dir"; return 1; fi
-    if ! systemctl stop "$SERVICE" || ! service_stopped; then red "无法停止失败服务；恢复材料保留在：$dir"; return 1; fi
+    if ! systemctl stop "$SERVICE" || ! service_stopped; then red "无法停止异常服务，回滚未完成。"$'\n'"  恢复材料：$dir"; return 1; fi
     if ! restore_arinode_transaction "$dir" "$@"; then
         rollback_failed=1
         red "警告：临时回滚文件恢复不完整，请立即检查 $CONFIG_DIR。"
@@ -3793,11 +3793,11 @@ restart_with_transaction() {
             fi
         else
             systemctl stop "$SERVICE" >/dev/null 2>&1 || service_restore_failed=1
-            yellow "原配置已恢复；操作前服务未运行，因此保持停止状态。"
+            yellow "  原配置已恢复。操作前服务未运行，请核对当前停止状态。"
         fi
     fi
     if ((rollback_failed || service_restore_failed)); then
-        yellow "为便于人工恢复，临时事务快照保留在：$dir"
+        yellow "  已保留临时快照，供人工恢复：$dir"
     else
         rm -rf -- "$dir"
     fi
@@ -3879,7 +3879,7 @@ xray=[c for c in cores if isinstance(c,dict) and norm(c.get('Type'))=='xray']
 if 'sing' in used_types and not sing: sing=[{}]
 if 'xray' in used_types and not xray: xray=[{}]
 detected=[name for name,found in (("Sing-box",sing),("Xray",xray)) if found]
-print("  检测内核  "+ui_tint(" / ".join(detected) or "未识别","1"))
+print("  配置内核  "+ui_tint(" / ".join(detected) or "未识别","1"))
 try:
  with os.fdopen(3,encoding="utf-8") as source: meta,normalized=json.load(source)
 except (OSError,ValueError): sys.exit("无法读取 DNS 管理记录。")
@@ -3891,7 +3891,7 @@ if meta is not None:
  invalid=False
  for key,group,field,target in [('sing',sing,'OriginalPath',singp),('xray',xray,'DnsConfigPath',xrayp)]:
   if (meta.get('managed') or {}).get(key) and (not target.is_file() or not any(c.get(field)==str(target) for c in group)):
-   print(ui_tint('  注意  '+key+' DNS 文件或内核引用与记录不符，请核对菜单 9。','33')); invalid=True
+   print(ui_tint('  DNS 核验  '+key+' 文件缺失或内核引用与记录不符，请核对菜单 9。','31')); invalid=True
  import ipaddress,urllib.parse
  try:
   if not any(meta['managed'].get(k) for k in ('sing','xray')): raise ValueError('缺少 DNS Core 管理记录')
@@ -3899,7 +3899,7 @@ if meta is not None:
   for key,target,field in [('sing',singp,'OriginalPath'),('xray',xrayp,'DnsConfigPath')]:
    rec=meta['managed'].get(key)
    if not rec: continue
-   if not isinstance(rec,dict) or rec.get('path')!=str(target): raise ValueError('invalid record')
+   if not isinstance(rec,dict) or rec.get('path')!=str(target): raise ValueError('DNS 管理记录或文件路径无效')
    if not isinstance(rec.get('cores'),list) or not rec['cores']: raise ValueError('Core 管理记录缺失')
    for saved in rec['cores']:
     matches=[c for c in cores if norm(c.get('Type'))==norm(saved.get('type')) and str(c.get('Name') or '')==str(saved.get('name') or '')]
@@ -3949,14 +3949,14 @@ if meta is not None:
     # 菜单 9 临时交给 Xray 的 XHTTP 节点已由对应的 Xray 记录覆盖。
     if key in meta['managed']['xray'].get('node_keys',[]): required_sing.discard(id(matches[0]))
  except Exception as exc:
-  print(ui_tint('  DNS 文件与管理记录不一致：'+str(exc),'31')); invalid=True
+  print(ui_tint('  DNS 核验  未通过，文件与管理记录不一致：'+str(exc),'31')); invalid=True
  if invalid: sys.exit(1)
  missing=[]
  if state=='enabled':
   if required_xray: missing.append('Xray')
   if required_sing: missing.append('Sing-box')
  if missing:
-  print(ui_tint('  DNS 配置  部分 '+' / '.join(missing)+' 节点未关联自定义 DNS，请在菜单 9 重新设置。','33'))
+  print(ui_tint('  DNS 配置  部分 '+' / '.join(missing)+' 节点未关联自定义 DNS。\n            请在菜单 9 选择 1 重新设置。','33'))
  else:
   print('  DNS 配置  '+(ui_tint('已启用自定义 DNS','32') if state=='enabled' else ui_tint('使用系统 DNS（保留已有分流规则）','36')))
  if meta.get('ip') and state=='enabled': print(('  受管地址  ' if missing else '  当前地址  ')+ui_tint(meta['ip'],'1'))
@@ -3964,7 +3964,7 @@ if meta is not None:
  if meta.get('managed',{}).get('sing'): print('  配置文件  '+str(singp))
  if meta.get('managed',{}).get('xray'): print('  配置文件  '+str(xrayp))
 else:
- print('  DNS 配置  '+ui_tint('尚未由本脚本配置','33'))
+ print('  DNS 配置  '+ui_tint('尚未由本脚本管理','33'))
  for c in sing: print('  Sing-box OriginalPath  '+str(c.get('OriginalPath') or '未设置（内核默认）'))
  for c in xray: print('  Xray DnsConfigPath     '+str(c.get('DnsConfigPath') or '未设置（内核默认）'))
 PY_DNS_STATUS
@@ -3983,7 +3983,7 @@ _dns_apply() {
         current="${current:-1.1.1.1}"
     fi
     echo
-    if [[ "${2:-}" != defer ]]; then ui_note 36 "提示" "自动识别节点内核，保留已有分流规则。"; fi
+    if [[ "${2:-}" != defer ]]; then ui_note 36 "提示" "自动识别内核，保留已有分流规则。" "请输入 IPv4 或 IPv6 地址，回车使用方括号内的地址。" "运行中的节点会在配置变化后自动重启。"; fi
     if [[ -z "$dns_ip" ]]; then
         read -e -r -p "  请输入 DNS 解锁 IP [${current}]： " dns_ip || return 1
         dns_ip="${dns_ip:-$current}"
@@ -4001,11 +4001,11 @@ _dns_apply() {
     if [[ "${2:-}" != defer ]]; then trap 'abort_config_transaction "$txn_dir" "$service_was_active" "$CONFIG" "$DNS_CONFIG" "$XRAY_DNS_CONFIG" "$DNS_META"' INT TERM HUP; fi
     if ! apply_dns_files "$txn_dir" "$dns_ip"; then
         if ! restore_arinode_transaction "$txn_dir" "$CONFIG" "$DNS_CONFIG" "$XRAY_DNS_CONFIG" "$DNS_META"; then
-            red "自定义 DNS 设置失败，且外层快照恢复不完整；恢复材料保留在：$txn_dir"
+            red "自定义 DNS 设置失败，未能完整恢复原配置。"$'\n'"  恢复材料：$txn_dir"
             return 1
         fi
         rm -rf -- "$txn_dir"
-        red "自定义 DNS 设置失败；已恢复操作前的配置，服务未重启。"
+        red "自定义 DNS 设置失败，已恢复原配置，服务未重启。"
         return 1
     fi
     finish_dns_change "$txn_dir" "$service_was_active" "${2:-auto}"
@@ -4289,7 +4289,7 @@ if record_only:
    rec['node_keys']=sorted(set(keys)|added)
    atomic_json(metap,original)
  atomic_json(cfgp,cfg)
- print('\n  已保存配置。')
+ print('\n  已保存节点配置，仍使用系统 DNS。')
  sys.exit(0)
 
 used={'sing':set(),'xray':set()}; sing_nodes=[]; xray_nodes=[]
@@ -4573,7 +4573,7 @@ if sing_idx: atomic_json(singp,sing_base)
 if xray_idx: atomic_json(xrayp,xray_base)
 atomic_json(cfgp,cfg)
 atomic_json(metap,meta)
-print('  自定义 DNS  '+ip)
+print('  目标 DNS  '+ip)
 if xray_idx: print('  已核对 Xray 节点的面板 DNS 规则。')
 PY_DNS_APPLY
 }
@@ -4601,7 +4601,7 @@ finish_dns_change() {
             rm -rf -- "$dir"
             red "服务状态已变化或无法确认，已撤销本次 DNS 修改，未重启节点。"
         else
-            red "服务状态无法核实，未重启节点。请核查恢复材料：$dir"
+            red "服务状态已变化或无法核实，未重启节点。"$'\n'"  原配置未能完全恢复，请检查恢复材料：$dir"
         fi
         return 1
     fi
@@ -4610,7 +4610,7 @@ finish_dns_change() {
         green "  DNS 配置已保存，节点未运行，下次启动时生效。"
         return 0
     fi
-    blue "  正在自动重启 AriNode 并检查节点状态…"
+    blue "  正在重启 AriNode 并检查节点状态……"
     restart_with_transaction "$dir" "$was_active" "${paths[@]}"
 }
 
@@ -4624,9 +4624,9 @@ _dns_disable() {
     if [[ ! -f "$DNS_META" ]]; then
         local observed
         observed="$(ari_dns_input ip "$CONFIG" "${CONFIG%/*}")" || return 1
-        [[ -n "$observed" ]] || { yellow "当前未启用受管 DNS。"; return 0; }
+        [[ -n "$observed" ]] || { yellow "  当前未启用本脚本管理的 DNS，无需切换。"; return 0; }
     fi
-    confirm_yes "确认停用自定义 DNS，改用系统 DNS（/etc/resolv.conf）？" || return 0
+    confirm_yes "保留分流规则。配置有变化时，运行中的节点将重启。"$'\n'"  改用系统 DNS（/etc/resolv.conf）？回车取消。" || return 0
     local txn_dir service_was_active=0
     txn_dir="$(mktemp -d /run/arinode-dns-txn.XXXXXX)" || { red "无法创建临时 DNS 事务目录。"; return 1; }
     chmod 700 "$txn_dir" || { rm -rf -- "$txn_dir"; return 1; }
@@ -4929,17 +4929,17 @@ try:
  meta['state']='disabled'
  atomic_json(metap,meta)
 except Exception as exc:
- raise SystemExit('DNS 停用失败：'+str(exc))
+ raise SystemExit('停用自定义 DNS 失败：'+str(exc))
 print('  目标 DNS  系统 DNS（保留已有分流规则）')
 for warning in route_warnings: print('警告：'+warning,file=sys.stderr)
 PY_DNS_DISABLE
     then
         if ! restore_arinode_transaction "$txn_dir" "$CONFIG" "$DNS_CONFIG" "$XRAY_DNS_CONFIG" "$DNS_META"; then
-            red "停用 DNS 失败，且外层快照恢复不完整；恢复材料保留在：$txn_dir"
+            red "切换到系统 DNS 失败，未能完整恢复原配置。"$'\n'"  恢复材料：$txn_dir"
             return 1
         fi
         rm -rf -- "$txn_dir"
-        red "停用 DNS 失败；已恢复操作前的配置，服务未重启。"
+        red "切换到系统 DNS 失败，已恢复原配置，服务未重启。"
         return 1
     fi
     finish_dns_change "$txn_dir" "$service_was_active"
@@ -4963,7 +4963,7 @@ dns_menu() {
             1) dns_apply || red "DNS 设置失败。"; pause ;;
             2) dns_disable || red "切换到系统 DNS 失败。"; pause ;;
             0) return 0 ;;
-            *) red "无效选择。"; pause ;;
+            *) red "无效选项，请输入 0–2。"; pause ;;
         esac
     done
 }
@@ -5223,7 +5223,7 @@ menu_service_action() {
     local label="$1" detail reason
     echo
     if detail="$("$2" 2>&1)"; then
-        green "  ${label}成功！"
+        green "  节点已${label}。"
     else
         # 锁、服务定义及路径检查可能在 _service_action 之前退出。
         case "$detail" in
@@ -5238,9 +5238,9 @@ menu_service_action() {
             *'Failed to connect to bus'*|*'not been booted with systemd'*) reason="无法连接 systemd" ;;
             *) reason="服务操作前的检查未通过" ;;
         esac
-        red "  ${label}失败！"
+        red "  节点${label}失败。"
         # 仅给标签着色，原因正文使用终端默认前景色，兼容浅色和深色背景。
-        { printf '\n'; ui_text 33 "  失败原因："; printf '%s\n' "$reason"; } >&2
+        { printf '\n'; ui_text 33 "  失败原因  "; printf '%s\n' "$reason"; } >&2
     fi
     pause
 }
@@ -5248,28 +5248,28 @@ menu_service_action() {
 status_node() {
     local rc=0
     echo
-    ui_heading "服务状态"
+    ui_heading "AriNode 服务详情（systemd）"
     systemctl status "$SERVICE" --no-pager || rc=$?
     echo
-    ui_heading "服务启动状态"
+    ui_heading "开机启动与运行状态"
     if command -v systemctl >/dev/null 2>&1; then
         printf '  开机启动  '
         systemctl is-enabled "$SERVICE" 2>/dev/null || true
         printf '  运行状态  '
         systemctl is-active "$SERVICE" 2>/dev/null || true
     fi
-    if ((rc==3)); then yellow "服务未运行。"; return 0; fi
+    if ((rc==3)); then yellow "  AriNode 服务未运行。"; return 0; fi
     return "$rc"
 }
 logs_node() {
     require_arinode || return 1
-    ui_heading "实时日志"
-    ui_note 36 "日志" "按 Ctrl+C 停止查看日志。"
+    ui_heading "节点实时日志"
+    ui_note 36 "提示" "按 Ctrl+C 退出日志查看。"
     local rc=0 interrupted=0
     trap 'interrupted=1' INT
     "$ANCTL_BIN" log || rc=$?
     trap - INT
-    if ((interrupted || rc==130)); then echo "已退出日志查看。"; return 0; fi
+    if ((interrupted || rc==130)); then echo "  已退出日志查看。"; return 0; fi
     return "$rc"
 }
 
@@ -5301,7 +5301,7 @@ _backup_all() (
     initial_files="$(restore_file_state)" || return 1
     arinode_config_state || { red "配置结构无效，未发布备份。"; return 1; }
     unsafe_entry="$(find "$CONFIG_DIR" \( -name '*[[:cntrl:]]*' -o -type l -o \( ! -type f ! -type d \) -o -type f -links +1 \) -print -quit)" || return 1
-    [[ -z "$unsafe_entry" ]] || { red "配置目录含链接、特殊文件或控制字符，无法安全恢复。"; return 1; }
+    [[ -z "$unsafe_entry" ]] || { red "配置目录含链接、特殊文件或控制字符，已停止备份。"; return 1; }
     ensure_safe_directory "$BACKUP_DIR" || return 1
     mkdir -p "$BACKUP_DIR" || return 1
     chmod 700 "$BACKUP_DIR" || return 1
@@ -5323,10 +5323,10 @@ _backup_all() (
     current_files="$(restore_file_state)" || return 1
     [[ "$current_files" == "$initial_files" ]] || { red "备份期间配置目录发生变化，未发布备份包。"; return 1; }
     ln -T -- "$draft" "$archive" || { red "备份发布失败，请检查文件系统及同名文件。"; return 1; }
-    green "备份完成并通过校验："
-    echo "$archive"
-    ui_note 36 "内容" "备份 /etc/arinode/ 下的配置文件、证书和面板缓存，" \
-                     "包括 config.json 和各节点配置。"
+    green "  备份完成，校验通过。"
+    echo "  $archive"
+    ui_note 36 "内容" "已备份整个 /etc/arinode/ 目录，" \
+                     "包括 config.json、节点配置、证书和面板缓存。" "目录外的证书请另行备份。备份可能含 Token 和私钥。"
 
     ui_field "备份位置" "$BACKUP_DIR/"
 )
@@ -5506,7 +5506,7 @@ _edit_config() {
     require_arinode || return 1
     [[ -f "$CONFIG" ]] || { red "配置文件不存在：$CONFIG"; return 1; }
     require_command python3 && require_command sha256sum && require_command cmp || return 1
-    yellow "修改前建议先创建配置备份。保存后，运行中的 AriNode 可能立即重载受影响的节点。"
+    yellow "  编辑配置  $CONFIG"$'\n'"  建议先备份。保存后，AriNode 可能立即重载受影响的运行节点。"
     local editor="${EDITOR:-nano}" tmp txn_dir was_active=0
     local original_stamp compare_rc
     local -a edit_files=("$CONFIG")
@@ -5521,7 +5521,7 @@ if any(any(c in s for c in "\n\r\0") for s in args): sys.exit("EDITOR 参数包�
 print("\n".join(args))' "$editor")" || return 1
     mapfile -t editor_argv <<< "$parsed"
     if [[ ${#editor_argv[@]} == 0 ]] || ! command -v "${editor_argv[0]}" >/dev/null 2>&1; then editor_argv=(vi); fi
-    command -v "${editor_argv[0]}" >/dev/null 2>&1 || { red "未找到可用编辑器。"; return 1; }
+    command -v "${editor_argv[0]}" >/dev/null 2>&1 || { red "未找到可用编辑器。请检查 EDITOR，或安装 nano、vi。"; return 1; }
     tmp="$(mktemp "${CONFIG}.edit.XXXXXXXX")" || return 1
     txn_dir="$(mktemp -d /run/arinode-config-txn.XXXXXX)" || { rm -f -- "$tmp"; red "无法创建临时配置事务目录。"; return 1; }
     chmod 700 "$txn_dir" || { rm -f -- "$tmp"; rm -rf -- "$txn_dir"; return 1; }
@@ -5540,7 +5540,7 @@ print("\n".join(args))' "$editor")" || return 1
     fi
     if ! safe_regular "$tmp" || ! arinode_config_state "$tmp" || ! check_local_references "$tmp" "$CONFIG_DIR"; then
         rm -f -- "$tmp"; rm -rf -- "$txn_dir"
-        red "配置结构或文件引用校验失败，已丢弃临时文件；原配置保持不变。"
+        red "临时文件、配置结构或引用校验失败。"$'\n'"  临时文件已丢弃，原配置未更改。"
         return 1
     fi
     if ! safe_regular "$CONFIG" || ! cmp -s "$CONFIG" "$txn_dir/${CONFIG##*/}"; then
@@ -5567,11 +5567,11 @@ print("\n".join(args))' "$editor")" || return 1
     if ! chmod 600 "$tmp" || ! paths_unchanged "$original_stamp" "$CONFIG" || ! mv -fT -- "$tmp" "$CONFIG"; then
         rm -f -- "$tmp"
         if ! restore_arinode_transaction "$txn_dir" "$DNS_META"; then
-            red "配置保存失败，DNS 管理记录未能恢复。恢复材料：$txn_dir"; return 1
+            red "配置保存失败，DNS 管理记录未能恢复。"$'\n'"  恢复材料：$txn_dir"; return 1
         fi
         rm -rf -- "$txn_dir"; red "保存配置失败。"; return 1
     fi
-    green "配置文件已通过 JSON 校验并保存。"
+    green "  配置已通过 JSON 结构和文件引用检查，保存成功。"
     if confirm_yes "配置可能已自动重载。是否立即重启 AriNode？"; then
         restart_with_transaction "$txn_dir" "$was_active" "${edit_files[@]}"
     else
@@ -5585,8 +5585,7 @@ show_config() {
     require_arinode || return 1
     check_config_paths || return 1
     [[ -f "$CONFIG" && ! -L "$CONFIG" ]] || { red "配置文件不存在或为符号链接。"; return 1; }
-    ui_note 33 "注意" "配置中可能含有面板 Token 和 API 密钥。"
-    confirm_yes "确认在终端显示完整明文配置？" || return 0
+    ui_note 33 "注意" "配置可能含 Token 和密钥，请勿外传。"
     cat "$CONFIG"
 }
 
@@ -5601,7 +5600,7 @@ version_upgrade_menu() {
         ui_heading "版本与升级"
         version_text="$(timeout --kill-after=3s 15s "$ANCTL_BIN" version 2>/dev/null)" || version_text=""
         version_text="${version_text:-未知}"
-        printf '  %s\n' "${version_text/ (/$'\n  ('}"
+        printf '  当前版本  %s\n' "${version_text/ (/$'\n  ('}"
         echo
         ui_item 1 "检查官方最新版本"
         ui_item 2 "升级节点后端"
@@ -5610,9 +5609,9 @@ version_upgrade_menu() {
         read -e -r -p "  请选择 [0-2]： " choice || return 1
         case "$choice" in
             1) check_upgrade || red "版本检查失败。"; pause ;;
-            2) upgrade_arinode || red "升级失败。"; pause ;;
+            2) upgrade_arinode || red "未能确认后端升级完成。"; pause ;;
             0) return 0 ;;
-            *) red "无效选择。"; pause ;;
+            *) red "无效选项，请输入 0–2。"; pause ;;
         esac
     done
 }
@@ -5626,7 +5625,7 @@ _cert_manager() {
     require_command python3 || return 1
     require_command sha256sum || return 1
     [[ -f "$CONFIG" ]] || { red "配置文件不存在：$CONFIG"; return 1; }
-    yellow "修改证书配置前，建议先创建配置与证书备份。"
+    yellow "  修改证书前，建议在「备份与恢复」中备份配置和证书。"
     local expected txn_dir was_active=0
     local -a paths=("$CONFIG" "$DNS_CONFIG" "$XRAY_DNS_CONFIG" "$DNS_META")
     txn_dir="$(mktemp -d /run/arinode-cert-txn.XXXXXX)" || { red "无法创建临时证书事务目录。"; return 1; }
@@ -5643,11 +5642,11 @@ _cert_manager() {
     fi
     : > "$txn_dir/guarded" || { rm -rf -- "$txn_dir"; return 1; }
     trap 'abort_config_transaction "$txn_dir" "$was_active" "${paths[@]}"' INT TERM HUP
-    yellow "命名面板必须使用自身 ApiKey 或 ApiKeyEnv，不使用其他面板的 Token。"
+    yellow "  命名面板须使用自己的 ApiKey 或 ApiKeyEnv。"$'\n'"  不能借用其他面板的 Token。"
     if ! ARI_TX_DIR="$txn_dir" ARI_CERT_CREATED_LIST="$txn_dir/cert-created" ARINODE_PANEL_TOKEN="${ARINODE_PANEL_TOKEN:-}" configure_tls_certificates "$CONFIG" "" manage "$ARINODE_BIN" ||
        { [[ -f "$txn_dir/xhttp.json" ]] && ! apply_dns_files "$txn_dir" ""; }; then
         if ! restore_arinode_transaction "$txn_dir" "${paths[@]}"; then
-            red "证书或 DNS 配置失败，且外层快照恢复不完整；恢复材料保留在：$txn_dir"
+            red "证书或 DNS 配置失败，未能完整恢复原配置。"$'\n'"  恢复材料：$txn_dir"
             return 1
         fi
         cleanup_install_certs "$txn_dir/cert-created" || { red "证书清理失败：$txn_dir"; return 1; }
@@ -5658,14 +5657,14 @@ _cert_manager() {
         read -r expected < "$txn_dir/${CONFIG##*/}.expected" &&
             safe_regular "$CONFIG" &&
             [[ "$(timeout --kill-after=3s 30s sha256sum -- "$CONFIG")" == "$expected  $CONFIG" ]] ||
-            { red "证书配置提交后被修改，未重启服务，保留：$txn_dir"; return 1; }
+            { red "证书配置提交后发生变化或无法核验，未重启服务。"$'\n'"  恢复材料：$txn_dir"; return 1; }
     fi
     if [[ -f "$txn_dir/${CONFIG##*/}.expected" || -s "$txn_dir/cert-created" ]]; then
         if confirm_yes "证书配置已修改，是否立即重启 AriNode 使其生效？"; then
             restart_with_transaction "$txn_dir" "$was_active" "${paths[@]}"
         else
             rm -rf -- "$txn_dir"
-            yellow "已保存证书配置；请稍后执行 ari-node 菜单第 4 项重启节点；届时无本次临时回滚快照。"
+            yellow "  证书配置已保存。请稍后在 ari-node 主菜单选择 4 重启节点。"$'\n'"  本次临时回滚快照已清理。"
         fi
     else
         rm -rf -- "$txn_dir"
@@ -5682,11 +5681,11 @@ upgrade_arinode() { ari_locked _upgrade_arinode; }
 _upgrade_arinode() {
     require_arinode && check_managed_unit || return 1
     if ! check_backend_version; then
-        red "当前两份二进制版本不一致，无法可靠回滚。请使用菜单 1 保留配置重新安装官方版本。"
+        red "无法核实 arinode 与 anctl 的版本一致性，不能可靠回滚。"$'\n'"  请在主菜单选择 1，保留现有配置并重新安装官方版本。"
         return 1
     fi
     echo
-    ui_note 33 "建议" "升级前请先在「备份与恢复」中备份配置和证书。"
+    ui_note 33 "建议" "请先在「备份与恢复」中备份配置和证书。" "本次升级更新节点后端，不更新管理脚本。"
     confirm_yes "确认升级 AriNode？" || return 0
     local was_active txdir rc=0 tag current ctl oldline
     was_active="$(service_active_flag)" || return 1
@@ -5708,27 +5707,27 @@ _upgrade_arinode() {
     if ((rc)); then
         if cmp -s "$ARINODE_BIN" "$txdir/${ARINODE_BIN##*/}" && cmp -s "$ANCTL_BIN" "$txdir/${ANCTL_BIN##*/}"; then
             if ((was_active)) && ! { { [[ "$(service_active_flag)" == 1 ]] || systemctl start "$SERVICE"; } && wait_service_stable; }; then
-                red "官方升级失败，原服务未通过复核，恢复材料：$txdir"; return 1
+                red "官方升级失败，原服务未通过状态检查。"$'\n'"  恢复材料：$txdir"; return 1
             fi
             rm -rf -- "$txdir"
-        else red "官方升级失败但文件发生变化，不能确认归属；恢复材料：$txdir"; fi
+        else red "官方升级失败，文件发生变化，无法确认修改来源。"$'\n'"  恢复材料：$txdir"; fi
         return 1
     fi
-    current="$(timeout --kill-after=3s 15s "$ARINODE_BIN" version)" || { red "无法核实升级版本：$txdir"; return 1; }
-    ctl="$(timeout --kill-after=3s 15s "$ANCTL_BIN" version)" || { red "无法核实 CLI 版本：$txdir"; return 1; }
+    current="$(timeout --kill-after=3s 15s "$ARINODE_BIN" version)" || { red "无法核实升级后的 AriNode 版本。"$'\n'"  恢复材料：$txdir"; return 1; }
+    ctl="$(timeout --kill-after=3s 15s "$ANCTL_BIN" version)" || { red "无法核实升级后的 anctl 版本。"$'\n'"  恢复材料：$txdir"; return 1; }
     tag="$(sed -n 's/^AriNode upgraded to \([^[:space:]]*\)$/\1/p' "$txdir/upgrade.log")"
     if [[ -z "$tag" ]]; then
         local reported
         reported="$(sed -n 's/^AriNode \([^[:space:]]*\) is current; latest stable is [^[:space:]]*$/\1/p' "$txdir/upgrade.log")" || return 1
         if [[ -z "$reported" || ( "$current" != "AriNode $reported "* && "$current" != "AriNode $reported" ) ]]; then
-            red "未收到匹配的官方升级结果，未确认升级成功。恢复材料位于 $txdir"
+            red "官方升级结果与当前版本不匹配或缺失，无法确认升级成功。"$'\n'"  恢复材料：$txdir"
             return 1
         fi
         if ! cmp -s "$ARINODE_BIN" "$txdir/${ARINODE_BIN##*/}" || ! cmp -s "$ANCTL_BIN" "$txdir/${ANCTL_BIN##*/}"; then
-            red "未确认官方升级提交，恢复材料：$txdir"; return 1
+            red "程序文件比对未通过，无法确认官方升级是否完成。"$'\n'"  恢复材料：$txdir"; return 1
         fi
     elif [[ ( "$current" != "AriNode $tag "* && "$current" != "AriNode $tag" ) || "$ctl" != "$current" || "$oldline" == "$current" ]]; then
-        red "官方回执与当前版本不一致，拒绝自动覆盖；恢复材料：$txdir"; return 1
+        red "官方升级结果与当前版本不一致，拒绝自动覆盖。"$'\n'"  恢复材料：$txdir"; return 1
     fi
     local bin_digest ctl_digest
     bin_digest="$(sha256sum "$ARINODE_BIN")" || return 1
@@ -5747,15 +5746,15 @@ _upgrade_arinode() {
            systemctl start "$SERVICE" && wait_service_stable; then
             rm -rf -- "$txdir"; red "新版本健康检查失败，已恢复原程序及运行状态。"; return 1
         fi
-        red "自动回滚未完成；恢复材料：$txdir"; return 1
+        red "新版本未通过健康检查，自动回滚未完成。"$'\n'"  恢复材料：$txdir"; return 1
     fi
     check_backend_version || { red "升级版本核验失败；恢复材料：$txdir"; return 1; }
     trap - INT TERM HUP
     rm -rf -- "$txdir" || return 1
     if [[ -n "$tag" ]]; then
-        green "AriNode 后端升级完成。"
+        green "  AriNode 后端升级完成，版本核验通过。"
     else
-        green "AriNode 后端无需升级。"
+        green "  当前 AriNode 后端无需升级。"
     fi
 }
 
@@ -5775,7 +5774,7 @@ list_backups() {
     listing="$(backup_rows "$BACKUP_DIR")" || return 1
     if [[ -z "$listing" ]]; then yellow "尚无备份。"; return 0; fi
     while IFS=$'\t' read -r stamp name summary; do
-        printf '%s  %s\n' "$summary" "$name"
+        printf '  %s\n    %s\n' "$summary" "$name"
     done <<< "$listing"
 }
 
@@ -5809,11 +5808,11 @@ _restore_backup() {
     while IFS=$'\t' read -r stamp backup_name summary; do
         archives+=("$backup_name")
     done <<< "$listing"
-    ui_heading "可用备份"
+    ui_heading "可用备份（按修改时间从新到旧）"
     local i=1 name
     for name in "${archives[@]}"; do ui_item "$i" "$name"; ((i+=1)); done
     local choice archive
-    read -r -p "  请输入备份编号（输入 0 取消）： " choice || return 1
+    read -r -p ""$'\n'"  请输入备份编号（必填，输入 0 取消）： " choice || return 1
     [[ "$choice" =~ ^[0-9]{1,9}$ ]] || { red "请输入有效的数字编号。"; return 1; }
     choice=$((10#$choice))
     # 以独立返回码标记“用户主动取消”，避免上层菜单把取消误当作普通操作完成并再次 pause。
@@ -5827,7 +5826,7 @@ _restore_backup() {
     if [[ "$files_only" == yes ]]; then was_active=0
     else was_active="$(service_active_flag)" || return 1; fi
     initial_files="$(restore_file_state "$CONFIG_DIR")" || return 1
-    confirm_yes "恢复「${archive##*/}」将覆盖当前 /etc/arinode，确认继续？" || return 2
+    confirm_yes "所选备份"$'\n'"    ${archive##*/}"$'\n'"  将替换整个 /etc/arinode/ 目录，包括配置、证书和面板缓存。"$'\n'"  该目录中未包含在备份内的文件也将被移除。"$'\n'"  目录外的程序和备份包不会被替换。"$'\n'"  确认恢复？" || return 2
     local restore_stage rollback_dir staged_config failed_config had_dir=0
     [[ ! -d "$CONFIG_DIR" ]] || had_dir=1
     restore_stage="$(mktemp -d /etc/.arinode-restore.XXXXXX)" || return 1
@@ -5870,7 +5869,7 @@ try:
   if required not in seen: raise ValueError('备份包缺少 etc/arinode/config.json')
   item=next(m for m in members if str(PurePosixPath(m.name))==required)
   if not item.isfile(): raise ValueError('config.json 不是普通文件')
- print('备份包路径及文件类型校验通过。')
+ print('  备份包路径和文件类型校验通过，接下来将解压并检查配置。')
 except Exception as e:
  print('备份包校验失败：'+str(e),file=sys.stderr); sys.exit(1)
 PY_TAR_CHECK
@@ -5895,7 +5894,7 @@ PY_TAR_CHECK
     check_local_references "$staged_config/config.json" "$staged_config" || { rm -rf -- "$restore_stage"; return 1; }
     local start_after_restore=no reply
     if (( ! was_active )) && [[ "$files_only" != yes ]]; then
-        if ! read -e -r -p "  是否立即启动节点使恢复配置生效？[y/N]： " reply; then
+        if ! read -e -r -p "  恢复后是否立即启动节点并检查运行状态？[y/N]： " reply; then
             rm -rf -- "$restore_stage"; red "输入中断，未恢复备份。"; return 1
         fi
         case "$reply" in
@@ -5919,16 +5918,16 @@ PY_TAR_CHECK
         local previous
         if ((had_dir)); then
             previous="$(restore_file_state "$rollback_dir")" && [[ "$previous" == "$initial_files" ]] ||
-                { red "原目录发生变化，停止自动恢复，保留：$restore_stage"; return 1; }
+                { red "原目录已变化，停止自动恢复。"$'\n'"  恢复材料：$restore_stage"; return 1; }
         fi
         if [[ -e "$CONFIG_DIR" || -L "$CONFIG_DIR" ]]; then
             if [[ ! -d "$CONFIG_DIR" || -L "$CONFIG_DIR" || "$(stat -c '%d:%i' -- "$CONFIG_DIR")" != "$incoming_id" ]] ||
                ! check_no_submounts "$CONFIG_DIR" || ! restore_move "$CONFIG_DIR" "$failed_config"; then
-                red "当前目录已替换或无法隔离，保留：$restore_stage"; return 1
+                red "当前目录已被替换或无法隔离。"$'\n'"  恢复材料：$restore_stage"; return 1
             fi
         fi
         if ((had_dir)); then
-            restore_move "$rollback_dir" "$CONFIG_DIR" || { red "原目录回滚失败，保留：$restore_stage"; return 1; }
+            restore_move "$rollback_dir" "$CONFIG_DIR" || { red "无法回滚到原目录。"$'\n'"  恢复材料：$restore_stage"; return 1; }
         fi
         return 0
     }
@@ -5954,7 +5953,7 @@ PY_TAR_CHECK
                 restore_original_tree || exit 130
             else red "不能停止服务，恢复材料：$restore_stage"; exit 130; fi
         fi
-        if ((was_active)); then systemctl start "$SERVICE" && wait_service_stable || { red "原服务未恢复，材料：$restore_stage"; exit 130; }; fi
+        if ((was_active)); then systemctl start "$SERVICE" && wait_service_stable || { red "原服务未能恢复运行。"$'\n'"  恢复材料：$restore_stage"; exit 130; }; fi
         cleanup_restore_stage
         red "恢复被中断，已恢复操作前状态。"
         exit 130
@@ -6000,7 +5999,7 @@ PY_TAR_CHECK
     if ! restore_move "$staged_config" "$CONFIG_DIR"; then
         trap '' INT TERM HUP
         if ((had_dir)) && ! restore_move "$rollback_dir" "$CONFIG_DIR"; then
-            red "严重：新配置安装失败，原配置自动回滚也失败。原配置保留在：$rollback_dir"
+            red "严重：新配置安装失败，原配置自动回滚也失败。"$'\n'"  原配置仍保留在：$rollback_dir"
             red "临时恢复目录保留：$restore_stage"
             return 1
         fi
@@ -6015,7 +6014,7 @@ PY_TAR_CHECK
         trap '' INT TERM HUP
         if ! service_stopped; then
             if ! systemctl stop "$SERVICE" || ! service_stopped; then
-                red "${reason}；无法停止服务，未覆盖当前目录。原配置仍保留在：$rollback_dir"
+                red "${reason}。无法停止服务，未覆盖当前目录。"$'\n'"  原配置仍保留在：$rollback_dir"
                 red "临时恢复目录保留：$restore_stage"
                 return 1
             fi
@@ -6024,7 +6023,7 @@ PY_TAR_CHECK
         cleanup_restore_stage
         if ((was_active)); then
             if ! systemctl start "$SERVICE" || ! wait_service_stable; then
-                red "${reason}；原配置已恢复，但原服务未能重新启动，请检查 journalctl -u ${SERVICE}。"
+                red "${reason}。原配置已恢复，但原服务未能重新启动。"$'\n'"  请检查日志：journalctl -u ${SERVICE}"
                 return 1
             fi
         fi
@@ -6058,17 +6057,17 @@ PY_TAR_CHECK
     trap - INT TERM HUP
     cleanup_restore_stage
     if ((was_active)) || [[ "$start_after_restore" == yes ]]; then
-        green "配置与证书恢复完成，运行状态已验证。"
+        green "  配置与证书已恢复，运行状态检查通过。"
     elif [[ "$files_only" == yes ]]; then
-        green "文件恢复完成。请选择主菜单 1，再选 1 保留配置并安装 AriNode。"
+        green "  文件已恢复，尚未安装 AriNode。"$'\n'"  请在主菜单选择 1，再选 1 保留现有配置并安装。"
     else
-        yellow "文件恢复完成，尚未启动验证。"
+        yellow "  文件已恢复。节点尚未启动，运行状态未验证。"
     fi
 }
 
 dsom_status() {
     require_arinode || return 1
-    echo "正在读取本机 AriNode 状态 API（默认 http://127.0.0.1:18086/v1/status）……"
+    echo "  正在读取本机 AriNode 状态 API……"$'\n'"  默认地址  http://127.0.0.1:18086/v1/status"
     local pid token addr
     pid="$(unit_property "$SERVICE" MainPID)" || return 1
     [[ "$pid" =~ ^[1-9][0-9]*$ ]] || { red "服务未运行，无法读取状态 API。"; return 1; }
@@ -6105,15 +6104,15 @@ decimal_range() {
 dsom_diagnose() {
     require_arinode || return 1
     local host port attempts timeout
-    read -e -r -p "  请输入你有权诊断的 SOCKS5 网关主机名或 IP：" host || return 1
+    read -e -r -p "  请输入你有权诊断的 SOCKS5 网关主机名或 IP： " host || return 1
     [[ -n "$host" ]] || { red "主机不能为空。"; return 1; }
-    read -e -r -p "  请输入网关 TCP 端口：" port || return 1
+    read -e -r -p "  请输入网关 TCP 端口（1–65535）： " port || return 1
     port="$(decimal_range "$port" 1 65535)" || { red "端口无效。"; return 1; }
-    read -e -r -p "  TCP 检测次数 [10]：" attempts || return 1; attempts="${attempts:-10}"
-    read -e -r -p "  单次超时秒数 [5]：" timeout || return 1; timeout="${timeout:-5}"
+    read -e -r -p "  TCP 检测次数（1–50）[10]： " attempts || return 1; attempts="${attempts:-10}"
+    read -e -r -p "  单次超时（1–30 秒）[5]： " timeout || return 1; timeout="${timeout:-5}"
     attempts="$(decimal_range "$attempts" 1 50)" || { red "检测次数必须为 1–50。"; return 1; }
     timeout="$(decimal_range "$timeout" 1 30)" || { red "超时必须为 1–30 秒。"; return 1; }
-    yellow "最多约 $((attempts*(timeout+1))) 秒（另含 DNS 查询时间），可按 Ctrl+C 取消。"
+    yellow "  最多约 $((attempts*(timeout+1))) 秒，另计 DNS 查询时间。按 Ctrl+C 取消。"
     [[ "$host" != *[[:space:]]* && "$host" != -* && "$host" != */* ]] || { red "主机格式无效。"; return 1; }
     command timeout --foreground --kill-after=5s "$((attempts*(timeout+1)+30))s" "$ANCTL_BIN" dsom diagnose --host "$host" --port "$port" --attempts "$attempts" --timeout "$timeout"
 }
@@ -6145,7 +6144,7 @@ backup_menu() {
                 fi
                 ;;
             0) return 0 ;;
-            *) red "无效选择。"; pause ;;
+            *) red "无效选项，请输入 0–3。"; pause ;;
         esac
     done
 }
@@ -6168,7 +6167,7 @@ dsom_menu() {
             1) dsom_status || red "DSOM 状态读取失败。"; pause ;;
             2) dsom_diagnose || red "DSOM 诊断失败。"; pause ;;
             0) return 0 ;;
-            *) red "无效选择。"; pause ;;
+            *) red "无效选项，请输入 0–2。"; pause ;;
         esac
     done
 }
@@ -6191,7 +6190,7 @@ advanced_menu() {
             3) cert_manager || red "协议 / TLS / 证书检查未通过。"; pause ;;
             4) dsom_menu || return $? ;;
             0) return 0 ;;
-            *) red "无效选择。"; pause ;;
+            *) red "无效选项，请输入 0–4。"; pause ;;
         esac
     done
 }
@@ -6201,8 +6200,8 @@ uninstall_arinode() { ari_locked _uninstall_arinode; }
 _uninstall_arinode() {
     echo
     ui_heading "卸载 AriNode" 31 >&2
-    ui_note 33 "移除" "停止并禁用 AriNode 服务，删除主程序、anctl、" \
-                     "systemd 服务文件和 ari-node 管理命令。"
+    ui_note 33 "移除" "停止并禁用 AriNode 服务，移除官方自动升级任务。" \
+                     "删除 systemd 服务文件、主程序、anctl 和 ari-node。" "同时删除管理器配置 /etc/arinode-manager.conf。"
     ui_note 36 "保留" "配置和证书  $CONFIG_DIR" \
                      "备份目录    $BACKUP_DIR"
     echo
@@ -6269,7 +6268,7 @@ _uninstall_arinode() {
     [[ "$(unit_property "$SERVICE" LoadState)" == not-found ]] || { red "仍存在有效服务定义，保留程序。"; return 1; }
     paths_unchanged "$files_before" "${files[@]}" || return 1
     rm -f -- "$ARINODE_BIN" "$ANCTL_BIN" "$MANAGER_BIN" "$MANAGER_CONFIG" || return 1
-    green "AriNode 程序、服务文件及 ari-node 管理命令已卸载。"
+    green "  AriNode 程序、服务文件、管理命令和管理器配置已卸载。"
     ui_note 36 "保留" "配置和证书  $CONFIG_DIR" \
                      "备份目录    $BACKUP_DIR"
 }
@@ -6289,7 +6288,7 @@ show_menu() {
     local overview
     overview="$(timeout --kill-after=1s 3s "$(type -P systemctl)" show "$SERVICE" -p LoadState -p ActiveState 2>/dev/null)" || overview=""
     if [[ -z "$overview" ]]; then
-        ui_field "安装状态" "无法查询 systemd，服务状态未知" 33
+        ui_field "安装状态" "无法查询 systemd，安装和服务状态待确认" 33
     elif [[ -x "$ARINODE_BIN" && -x "$ANCTL_BIN" && "$overview" == *LoadState=loaded* ]] &&
          safe_regular "$ARINODE_BIN" && safe_regular "$ANCTL_BIN"; then
         if ((cfg_rc==0)); then ui_field "安装状态" "已安装 / 已配置" 32
@@ -6303,7 +6302,7 @@ show_menu() {
            [[ "$version_text" =~ ^AriNode[[:space:]]+([^[:space:]]+) ]]; then
             ui_field "后端版本" "${BASH_REMATCH[1]}"
         else
-            ui_field "后端版本" "未知"
+            ui_field "后端版本" "无法读取或识别" 33
         fi
     else
         ui_field "安装状态" "未安装" 33
@@ -6327,16 +6326,16 @@ main_menu() {
             2) menu_service_action 启动 start_node ;;
             3) menu_service_action 停止 stop_node ;;
             4) menu_service_action 重启 restart_node ;;
-            5) status_node || red "状态查询失败。"; pause ;;
-            6) logs_node || red "日志查看失败。"; pause ;;
-            7) show_config || red "查看配置失败。"; pause ;;
-            8) edit_config || red "编辑或校验配置失败。"; pause ;;
-            9) dns_menu || { red "DNS 管理失败。"; pause; } ;;
+            5) status_node || red "未能查询服务状态，请检查 systemd 和 arinode.service。"; pause ;;
+            6) logs_node || red "无法查看节点日志，请检查 AriNode 和 anctl。"; pause ;;
+            7) show_config || red "无法查看配置，请检查 config.json 的路径和读取权限。"; pause ;;
+            8) edit_config || red "配置编辑或校验未完成，请检查编辑器、配置格式和文件引用。"; pause ;;
+            9) dns_menu || { red "无法进入或继续使用 DNS 菜单，请检查节点配置和终端输入。"; pause; } ;;
             10) advanced_menu || { red "高级功能菜单异常退出。"; pause; } ;;
             11)
                 if uninstall_arinode; then exit 0; else
                     local un_rc=$?
-                    if ((un_rc!=2)); then red "卸载未完成。"; pause; fi
+                    if ((un_rc!=2)); then red "卸载未完成，请核对服务、程序文件和管理命令的状态。"; pause; fi
                 fi
                 ;;
             0) exit 0 ;;
@@ -6373,15 +6372,15 @@ main() {
         upgrade) upgrade_arinode ;;
         cert-check|cert-config) cert_manager ;;
         *)
-            echo "用法："
+            echo "  AriNode 管理命令用法"
             echo "  bash ${0##*/}                 打开管理菜单"
             echo "  bash ${0##*/} install         安装 / 初始化 AriNode"
             echo "  bash ${0##*/} status          查看服务状态"
             echo "  bash ${0##*/} backup          备份配置与证书"
-            echo "  bash ${0##*/} dns             自定义 DNS 解锁 IP 管理"
+            echo "  bash ${0##*/} dns             管理 DNS 解锁 IP"
             echo "  bash ${0##*/} upgrade-check   检查官方版本"
             echo "  bash ${0##*/} upgrade         升级 AriNode"
-            echo "  bash ${0##*/} cert-check      自动识别协议 / TLS / 证书配置"
+            echo "  bash ${0##*/} cert-check      识别协议、TLS 和证书"
             exit 1
             ;;
     esac
