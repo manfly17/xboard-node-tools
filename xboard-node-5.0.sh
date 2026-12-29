@@ -114,7 +114,7 @@ require_docker() {
         red "未检测到 Docker Compose V2。"
         return 1
     }
-    timeout --kill-after=5s 20s docker info >/dev/null 2>&1 || { red "Docker 服务不可用。"; return 1; }
+    timeout --kill-after=5s 20s docker info >/dev/null 2>&1 || { red "Docker 服务不可用。请检查服务状态和连接权限。"; return 1; }
 }
 
 # -------------------- 统一依赖检查 --------------------
@@ -126,7 +126,7 @@ require_tools() {
     done
     if ((${#missing[@]})); then
         red "缺少依赖：${missing[*]}"
-        echo "请在使用相关操作前安装缺失的依赖。" >&2
+        echo "请先安装上述工具，再重试。" >&2
         return 1
     fi
     return 0
@@ -135,7 +135,7 @@ require_tools() {
 check_dependencies() {
     require_tools python3 openssl flock mktemp timeout || return 1
     require_docker || return 1
-    green "依赖检查通过。"
+    green "  依赖检查通过。"
     return 0
 }
 
@@ -167,7 +167,7 @@ check_manager_config_file() {
     owner="$(stat -c '%u' -- "$file" 2>/dev/null)" || return 1
     mode="$(stat -c '%a' -- "$file" 2>/dev/null)" || return 1
     if [[ "$owner" != 0 || ! "$mode" =~ ^[0-7]{3,4}$ || "$(stat -c '%h' -- "$file")" != 1 ]] || (( (8#$mode & 07177) != 0 )); then
-        red "管理器配置必须由 root 所有且权限不宽于 600：$file"
+        red "管理器配置须归 root 所有，权限不得宽于 600，且不能有其他硬链接。"$'\n'"  文件      $file"
         return 1
     fi
 }
@@ -198,7 +198,7 @@ save_manager_config() {
     local dir tmp
     dir="$(dirname "$MANAGER_CONFIG")"
     mkdir -p "$dir" || return 1
-    [[ ! -L "$dir" && ! -L "$MANAGER_CONFIG" ]] || { red "拒绝写入符号链接管理器配置路径。"; return 1; }
+    [[ ! -L "$dir" && ! -L "$MANAGER_CONFIG" ]] || { red "管理器配置或其目录是符号链接，已停止写入。"; return 1; }
     tmp="$(mktemp "$dir/.xboard-node-manager.XXXXXXXX")" || return 1
     if ! python3 -I -c 'import shlex,sys; print("PROJECT_DIR="+shlex.quote(sys.argv[1]))' "$PROJECT_DIR" > "$tmp" || ! chmod 600 "$tmp" ||
        ! paths_unchanged "$1" "$MANAGER_CONFIG" || ! mv -fT -- "$tmp" "$MANAGER_CONFIG"; then
@@ -210,7 +210,7 @@ save_manager_config() {
 
 require_interactive_tty() {
     if [[ ! -t 0 ]] || ! ( : </dev/tty >/dev/tty ) 2>/dev/null; then
-        red "此操作需要交互式终端（/dev/tty）；请直接在 SSH/终端会话中运行，不要使用无终端管道、CI 或 nohup。"
+        red "此操作需要交互式终端（/dev/tty）。"$'\n'"    请直接在 SSH 或本机终端运行，避免无终端管道、CI 或 nohup。"
         return 1
     fi
 }
@@ -236,13 +236,13 @@ safe_regular() {
 
 validate_project_path() {
     [[ "$PROJECT_DIR" == /* && "$PROJECT_DIR" != / && "$PROJECT_DIR" != *[[:cntrl:]]* ]] || {
-        red "项目路径必须为非根绝对目录。"; return 1;
+        red "项目目录必须使用绝对路径，不能是 /，也不能包含控制字符。"; return 1;
     }
     local canonical
     canonical="$(readlink -m -- "$PROJECT_DIR")" || return 1
     [[ "$canonical" == "$PROJECT_DIR" ]] || { red "项目路径包含符号链接或非规范路径：$PROJECT_DIR"; return 1; }
     # 不能把通用系统目录当成项目目录。
-    case "$PROJECT_DIR" in /root|/etc|/usr|/var|/home|/opt|/tmp|/run|/bin|/sbin|/lib|/lib64|/dev|/proc|/sys) red "不安全的项目路径"; return 1;; esac
+    case "$PROJECT_DIR" in /root|/etc|/usr|/var|/home|/opt|/tmp|/run|/bin|/sbin|/lib|/lib64|/dev|/proc|/sys) red "不能将系统目录用作节点项目目录。"; return 1;; esac
     local parent="$PROJECT_DIR" owner mode
     while [[ "$parent" != / ]]; do
         if [[ -e "$parent" ]]; then
@@ -617,7 +617,7 @@ transaction() (
         original="$(timeout --kill-after=3s 15s docker inspect -f '{{.State.Status}}' "$original_id")" || return 1
         original_image="$(timeout --kill-after=3s 15s docker inspect -f '{{.Image}}' "$original_id")" || return 1
         case "$original" in running|exited|created) ;; *) red "容器状态不稳定：$original"; return 1;; esac
-        [[ -f "$PROJECT_DIR/compose.yml" ]] || { red "已有容器但缺少原 compose.yml，无法可靠回滚；请先恢复原 Compose 文件。"; return 1; }
+        [[ -f "$PROJECT_DIR/compose.yml" ]] || { red "已有容器，但缺少 compose.yml，无法可靠回滚。"$'\n'"  请先恢复原 compose.yml。"; return 1; }
     fi
     original_tag="$(timeout --kill-after=3s 15s docker image ls --no-trunc --format '{{.ID}}' "$IMAGE")" || return 1
     [[ -z "$original_tag" || "$original_tag" =~ ^sha256:[0-9a-f]{64}$ ]] || return 1
@@ -630,7 +630,7 @@ transaction() (
         trap '' INT TERM HUP
         if ((status != 0)) && [[ -f "$work/changes.json" || "$runtime_dirty" == yes || "$upgraded" == yes ]]; then
             if [[ "$instance_conflict" == yes ]]; then
-                red "容器实例已变化或无法确认，未干预新容器。恢复材料：$work"
+                red "容器实例已变化或无法确认，未操作新容器。"$'\n'"  恢复材料  $work"
                 exit 1
             fi
             # 重启使用 --pull never。启动时读到的标签仅用于核对当前容器，回滚仍以重启前的快照为准。
@@ -639,7 +639,7 @@ transaction() (
                 tag_touched=no
             fi
             red "操作失败，正在回滚。"
-            current_tag="$(timeout --kill-after=3s 15s docker image ls --no-trunc --format '{{.ID}}' "$IMAGE")" || { red "镜像状态不可查询，恢复材料：$work"; exit 1; }
+            current_tag="$(timeout --kill-after=3s 15s docker image ls --no-trunc --format '{{.ID}}' "$IMAGE")" || { red "无法查询镜像状态，回滚中止。"$'\n'"  恢复材料  $work"; exit 1; }
             if [[ "$current_tag" != "$expected_tag" ]]; then
                 # 补拉后创建失败也可能留下新标签。只恢复本次停下的原实例，不认领或修改标签。
                 if [[ "$stopped_original" == yes && "$runtime_dirty" == yes && "$original" == running &&
@@ -654,71 +654,71 @@ transaction() (
                     # 原来未运行，不认领标签。只在实例、镜像与状态不变时恢复这次提交的文件。
                     inactive_only=yes
                 else
-                    red "镜像标签发生未确认的外部变更，恢复材料：$work"; exit 1
+                    red "镜像标签发生外部变更，无法确认来源，已中止回滚。"$'\n'"  恢复材料  $work"; exit 1
                 fi
             fi
-            tx_patch verify-rollback || { red "配置已被外部更改，未停止容器；恢复材料：$work"; exit 1; }
+            tx_patch verify-rollback || { red "配置已变更或无法核实，本次回滚未停止容器。"$'\n'"  恢复材料  $work"; exit 1; }
             if [[ "$runtime_dirty" == yes ]]; then
-                rollback_id="$(managed_container_id)" || { red "无法确认容器归属，回滚材料保留在：$work/old"; exit 1; }
+                rollback_id="$(managed_container_id)" || { red "无法确认容器归属，回滚中止。"$'\n'"  恢复材料  $work/old"; exit 1; }
                 # Compose 失败时可能尚未登记新实例。此时不能凭同名接管另一容器。
                 if [[ -n "$rollback_id" && "$rollback_id" != "${tracked_id:-$original_id}" ]]; then
-                    red "容器实例发生变化，未干预新容器。恢复材料：$work"; exit 1
+                    red "容器实例已变化，未操作新容器。"$'\n'"  恢复材料  $work"; exit 1
                 fi
                 if [[ "$inactive_only" == yes ]]; then
                     if [[ "$rollback_id" != "$original_id" ]] ||
                        { [[ -n "$rollback_id" ]] && { [[ -z "$original_image" ]] ||
                          [[ "$(timeout --kill-after=3s 15s docker inspect -f '{{.Image}}' "$rollback_id")" != "$original_image" ]]; }; }; then
-                        red "原容器或镜像发生变化，未修改标签。恢复材料：$work"; exit 1
+                        red "原容器或镜像已变化，未修改镜像标签。"$'\n'"  恢复材料  $work"; exit 1
                     fi
                     if [[ -n "$rollback_id" ]]; then require_stopped=yes; fi
                 elif [[ "$original_only" == yes ]]; then
                     # 此路径仅允许 docker start 原 ID，不能进入重建或重新标记镜像的分支。
                     if [[ "$rollback_id" != "$original_id" ]] || ! verify_original_container ||
                        [[ "$(timeout --kill-after=3s 15s docker inspect -f '{{.Image}}' "$original_id")" != "$original_image" ]]; then
-                        red "无法确认原容器或镜像，未修改标签。恢复材料：$work"; exit 1
+                        red "无法确认原容器或镜像，未修改镜像标签。"$'\n'"  恢复材料  $work"; exit 1
                     fi
                     require_stopped=yes
                 elif [[ -n "$rollback_id" ]]; then
-                    state="$(timeout --kill-after=3s 15s docker inspect -f '{{.State.Status}}' "$rollback_id")" || { red "无法核实容器状态：$work"; exit 1; }
+                    state="$(timeout --kill-after=3s 15s docker inspect -f '{{.State.Status}}' "$rollback_id")" || { red "无法核实容器状态，回滚中止。"$'\n'"  恢复材料  $work"; exit 1; }
                     if [[ "$state" == restarting || ( "$state" == running && ( "$rollback_id" != "$original_id" || "$original" != running || -f "$work/changes.json" ) ) ]]; then
-                        timeout --kill-after=10s 90s docker stop "$rollback_id" || { red "无法停止容器，回滚材料保留在：$work/old"; exit 1; }
+                        timeout --kill-after=10s 90s docker stop "$rollback_id" || { red "无法停止容器，回滚中止。"$'\n'"  恢复材料  $work/old"; exit 1; }
                         require_stopped=yes
                     elif [[ "$state" == exited || "$state" == created ]]; then
                         require_stopped=yes
                     elif [[ "$state" != running ]]; then
-                        red "容器暂态不稳定，恢复材料：$work"; exit 1
+                        red "容器状态不稳定，回滚中止。"$'\n'"  恢复材料  $work"; exit 1
                     fi
                 fi
             fi
             if [[ "$runtime_dirty" == yes ]]; then
                 local confirmed_id
                 if ! confirmed_id="$(managed_container_id)" || [[ "$confirmed_id" != "$rollback_id" ]]; then
-                    red "回滚期间容器实例发生变化或无法确认，恢复材料：$work"; exit 1
+                    red "回滚期间容器实例已变化或无法确认。"$'\n'"  恢复材料  $work"; exit 1
                 fi
                 if [[ "$require_stopped" == yes ]]; then
                     if ! state="$(timeout --kill-after=3s 15s docker inspect -f '{{.State.Status}}' "$rollback_id")" ||
                        [[ "$inactive_only" == yes && "$state" != "$original" ]] ||
                        [[ "$state" != exited && ( "$original_only" == yes || "$state" != created ) ]]; then
-                        red "未确认容器已停止，暂停回滚，恢复材料：$work"; exit 1
+                        red "无法确认容器已停止，回滚中止。"$'\n'"  恢复材料  $work"; exit 1
                     fi
                 fi
             fi
-            tx_patch rollback || { red "存在回滚冲突，恢复材料：$work"; exit 1; }
+            tx_patch rollback || { red "配置文件回滚失败，请核对上方的冲突或文件错误。"$'\n'"  恢复材料  $work"; exit 1; }
             if [[ "$inactive_only" == yes ]]; then
                 # 原实例从未启动或替换。只核对最初的状态，不执行任何容器或标签写操作。
                 runtime_dirty=no
-                verify_original_container || { red "文件已回滚，容器状态无法确认。恢复材料：$work"; exit 1; }
-                yellow "已恢复原配置，保留新出现的镜像标签。"
+                verify_original_container || { red "文件已回滚，但无法确认容器状态。"$'\n'"  恢复材料  $work"; exit 1; }
+                yellow "  原配置已恢复，新出现的镜像标签已保留。"
             fi
             # Restore the exact previous runtime image; never re-pull during rollback.
             if [[ "$runtime_dirty" == yes && -n "$original_image" && "$rollback_id" != "$original_id" ]]; then
-                current_tag="$(timeout --kill-after=3s 15s docker image ls --no-trunc --format '{{.ID}}' "$IMAGE")" || { red "无法核实镜像标签，恢复材料：$work"; exit 1; }
-                [[ "$current_tag" == "$expected_tag" ]] || { red "回滚期间镜像标签发生变化，未覆盖。恢复材料：$work"; exit 1; }
+                current_tag="$(timeout --kill-after=3s 15s docker image ls --no-trunc --format '{{.ID}}' "$IMAGE")" || { red "无法核实镜像标签，回滚中止。"$'\n'"  恢复材料  $work"; exit 1; }
+                [[ "$current_tag" == "$expected_tag" ]] || { red "回滚期间镜像标签已变化，未覆盖。"$'\n'"  恢复材料  $work"; exit 1; }
                 timeout --kill-after=5s 30s docker image tag "$original_image" "$IMAGE" || rc=1
                 expected_tag="$original_image"
                 tag_touched=yes
             fi
-            if ((rc)); then red "文件或镜像回滚失败；唯一恢复材料保留在：$work/old"; exit 1; fi
+            if ((rc)); then red "文件或镜像回滚失败，请妥善保留唯一的恢复副本。"$'\n'"  恢复材料  $work/old"; exit 1; fi
             if [[ "$runtime_dirty" == yes ]]; then
                 case "$original" in
                     running)
@@ -726,7 +726,7 @@ transaction() (
                             timeout --kill-after=10s 90s docker start "$original_id" && wait_container_stable "$original_image" || rc=1
                         else
                             compose up -d --no-deps --force-recreate --pull never "$SERVICE" && wait_container_stable "$original_image" || rc=1
-                            yellow "原容器已替换，已按现存配置和原镜像尝试恢复，容器状态可能有变化。"
+                            yellow "  原容器已被替换，已尝试按现有配置和原镜像恢复。"$'\n'"  容器状态可能有变化，请重新核对。"
                         fi ;;
                     exited|created)
                         if [[ "$rollback_id" != "$original_id" ]]; then
@@ -747,7 +747,7 @@ transaction() (
                         if [[ -z "$rollback_id" ]] ||
                            ! state="$(timeout --kill-after=3s 15s docker inspect -f '{{.State.Status}}' "$rollback_id")" ||
                            [[ "$state" != exited && "$state" != created ]]; then
-                            red "未能确认恢复前的停止状态，恢复材料：$work"; rc=1
+                            red "无法确认容器已恢复到原来的停止状态。"$'\n'"  恢复材料  $work"; rc=1
                         fi
                     fi
                 fi
@@ -755,16 +755,16 @@ transaction() (
             if [[ "$upgraded" == yes || "$tag_touched" == yes ]]; then
                 current_tag="$(timeout --kill-after=3s 15s docker image ls --no-trunc --format '{{.ID}}' "$IMAGE")" || rc=1
                 if ((rc==0)) && [[ "$current_tag" != "$rollback_tag" ]]; then
-                    [[ "$current_tag" == "$expected_tag" ]] || { red "恢复期间镜像标签发生变化，未覆盖。恢复材料：$work"; exit 1; }
+                    [[ "$current_tag" == "$expected_tag" ]] || { red "恢复期间镜像标签已变化，未覆盖。"$'\n'"  恢复材料  $work"; exit 1; }
                     if [[ -n "$rollback_tag" ]]; then timeout --kill-after=5s 30s docker image tag "$rollback_tag" "$IMAGE" || rc=1
                     elif [[ -n "$current_tag" ]]; then timeout --kill-after=5s 30s docker image rm "$IMAGE" || rc=1; fi
                 fi
             fi
             if [[ "$original_only" == yes && "$rc" == 0 ]]; then
-                yellow "已恢复原配置和原容器，保留新出现的镜像标签。"
+                yellow "  原配置和原容器已恢复，新出现的镜像标签已保留。"
             fi
             if ((rc)); then
-                red "配置文件已回滚，但容器状态恢复失败；请检查 Docker，并从以下目录保留的快照手动恢复：$work/old"
+                red "如有配置变更，文件已回滚。容器或镜像标签未能恢复。"$'\n'"  请检查 Docker，核对快照后手动恢复。"$'\n'"  恢复材料  $work/old"
                 exit 1
             fi
         fi
@@ -853,7 +853,7 @@ wait_container_stable() {
                     instance_conflict=yes
                     red "容器实例在核验期间发生变化"; return 1
                 fi
-                [[ "$state" != *:none ]] || yellow "容器进程稳定（无 Healthcheck，未验证节点流量）。"
+                [[ "$state" != *:none ]] || yellow "  容器进程已稳定。未配置 Healthcheck，尚未验证节点流量。"
                 return 0
             fi
         else
@@ -862,7 +862,7 @@ wait_container_stable() {
         previous="$state"
         sleep 1
     done
-    red "容器未稳定运行，最后状态为 ${state:-无法读取}（无 Healthcheck 时仅验证容器进程状态）。"
+    red "容器未稳定运行，最后状态为 ${state:-无法读取}"$'\n'"  未配置 Healthcheck 时，仅检查容器进程状态。"
     return 1
 }
 
@@ -916,18 +916,18 @@ install_manager_command() {
         if [[ -f "$MANAGER_BIN" ]]; then cp -a -- "$MANAGER_BIN" "$previous/old" || { rm -rf -- "$previous"; rm -f -- "$draft"; return 1; }; fi
         if ! paths_unchanged "$command_before" "$MANAGER_BIN" ||
            ! mv -fT -- "$draft" "$MANAGER_BIN"; then rm -rf -- "$previous"; rm -f -- "$draft"; return 1; fi
-        installed_command="$(managed_paths_stamp "$MANAGER_BIN")" || { red "无法确认管理命令，恢复材料保留：$previous"; return 1; }
+        installed_command="$(managed_paths_stamp "$MANAGER_BIN")" || { red "无法确认管理命令是否安装成功。"$'\n'"  恢复材料  $previous"; return 1; }
         if ! save_manager_config "$config_before"; then
             if ! paths_unchanged "$installed_command" "$MANAGER_BIN" || ! safe_regular "$MANAGER_BIN" ||
                ! cmp -s -- "$SELF_PATH" "$MANAGER_BIN"; then
-                red "无法核实刚安装的管理命令，恢复材料保留：$previous"; return 1
+                red "无法核实刚安装的管理命令。"$'\n'"  恢复材料  $previous"; return 1
             fi
             if [[ -f "$previous/old" || -L "$previous/old" ]]; then
                 if ! cp -a -- "$previous/old" "$draft" || ! paths_unchanged "$installed_command" "$MANAGER_BIN" ||
                    ! mv -fT -- "$draft" "$MANAGER_BIN"; then
-                    rm -f -- "$draft"; red "管理命令恢复失败：$previous"; return 1
+                    rm -f -- "$draft"; red "原管理命令恢复失败。"$'\n'"  恢复材料  $previous"; return 1
                 fi
-            else rm -f -- "$MANAGER_BIN" || { red "管理命令清理失败：$previous"; return 1; }; fi
+            else rm -f -- "$MANAGER_BIN" || { red "新安装的管理命令清理失败。"$'\n'"  恢复材料  $previous"; return 1; }; fi
             rm -rf -- "$previous"; return 1
         fi
         rm -rf -- "$previous"
@@ -973,8 +973,8 @@ YAML
     chmod 644 "$tmp" || return 1
     mv -fT -- "$tmp" "$PROJECT_DIR/compose.yml" || return 1
     case "$use_custom_dns" in
-        yes) green "compose.yml 已生成（自定义 DNS 已启用）。" ;;
-        no) green "compose.yml 已生成（使用宿主机 /etc/resolv.conf）。" ;;
+        yes) green "  已生成 compose.yml，配置为使用自定义 DNS。" ;;
+        no) green "  已生成 compose.yml，配置为使用宿主机的 /etc/resolv.conf。" ;;
     esac
 )
 
@@ -1283,14 +1283,14 @@ install_project() {
     echo
     ui_heading "Xboard-Node 安装 / 初始化"
     ui_field "项目目录" "$PROJECT_DIR"
-    [[ ! -L "$PROJECT_DIR/.git" ]] || { red "拒绝符号链接仓库。"; return 1; }
+    [[ ! -L "$PROJECT_DIR/.git" ]] || { red "项目的 .git 是符号链接，无法核实仓库来源。"; return 1; }
     check_managed_paths config compose.yml config/config.yml config/config.yml.example || return 1
     if [[ -d "$PROJECT_DIR/.git" ]]; then
         require_tools git || return 1
         local origin
         origin="$(cd "$PROJECT_DIR" && git config --get remote.origin.url)" || origin="$(git -C "$PROJECT_DIR" remote get-url origin)" || return 1
         origin="${origin,,}"
-        [[ "${origin%.git}" == "${REPO_URL%.git}" ]] || { red "现有 Git 仓库不是预期项目。"; return 1; }
+        [[ "${origin%.git}" == "${REPO_URL%.git}" ]] || { red "当前 Git 仓库的 origin 与预期的 Xboard-Node 仓库不符。"; return 1; }
         blue "  保留现有 Git 仓库，不自动拉取更新。"
     elif [[ -d "$PROJECT_DIR" ]]; then
         local first_entry
@@ -1334,9 +1334,9 @@ configure_install() {
             echo
             ui_heading "检测到有效的节点配置"
             ui_item 1 "保留现有配置，检查挂载并重建容器"
-            ui_item 2 "重新生成节点配置"
+            ui_item 2 "重新生成节点配置并重建容器"
             echo
-            read -r -p "  请选择 [1]： " config_choice || return 1
+            read -r -p "  请选择配置处理方式 [1]： " config_choice || return 1
             config_choice="${config_choice:-1}"
             case "$config_choice" in
                 1) regen=no ;;
@@ -1345,12 +1345,12 @@ configure_install() {
             esac
             ;;
         1)
-            blue "  未检测到有效配置，进入节点配置向导。"
+            blue "  节点尚未初始化，将进入配置向导。"
             regen=yes
             ;;
         *)
-            red "现有 config.yml 含未完成设置或格式异常。为避免覆盖现有数据，已停止初始化。"
-            red "请先检查配置文件，或确认后手动移走该文件再重新初始化。"
+            red "config.yml 不完整或格式异常，初始化已停止，原配置保留。"
+            red "请先检查 config.yml。如需重新初始化，请先备份并移走原文件。"
             return 1
             ;;
     esac
@@ -1378,12 +1378,12 @@ configure_install() {
     esac
 
     echo
-    ui_heading "配置已就绪，正在启动节点"
+    ui_heading "配置已就绪，正在重建并启动容器"
     ui_field "配置文件" "$PROJECT_DIR/config/config.yml"
     ui_field "运行方式" "Docker Compose"
     # 初始化成功即应用配置并启动容器，不再二次询问；失败时由外层事务回滚。
     apply_container || return 1
-    green "  Xboard-Node 已启动，运行状态检查通过。"
+    green "  Xboard-Node 已启动，容器运行状态检查通过。"
 
     install_manager_command || return 1
 }
@@ -1444,8 +1444,8 @@ names={"singbox":"sing_origin.json","xray":"xray_origin.json"}
 refs=[]
 labels=[]
 def conflict(reason):
-    detail="，".join(labels)
-    print(reason+("。"+detail if detail else ""),file=sys.stderr)
+    detail="\n  ".join(labels)
+    print(reason+("\n  "+detail if detail else ""),file=sys.stderr)
     if repair: sys.exit("未重建挂载，请先检查上述 DNS 配置。")
     sys.exit(2)
 if not (base/"config.yml").exists() and not repair:
@@ -1495,7 +1495,7 @@ try:
     address=values[0]
 except errors:
     if not repair or resolver.exists(): conflict("unlock-resolv.conf 缺少唯一有效的 nameserver，未覆盖现有文件。")
-    print("警告：unlock-resolv.conf 不完整，将按一致的内核 DNS 重建。",file=sys.stderr)
+    print("警告：缺少 unlock-resolv.conf。\n  确认各内核的 DNS 地址一致后将重建。",file=sys.stderr)
 ips=set()
 for i,name in enumerate(refs):
     try:
@@ -1532,8 +1532,8 @@ PY_DNS_VALIDATE
 
 choose_install_dns() {
     local answer current
-    ui_heading "自定义 DNS 解锁 IP"
-    ui_note 36 "提示" "按回车设置自定义 DNS，输入 n 使用系统 DNS。"
+    ui_heading $'\n  自定义 DNS 解锁 IP'
+    ui_note 36 "提示" "回车后填写 DNS 解锁 IP，可用 IPv4 或 IPv6。" "输入 n 使用宿主机的系统 DNS。"
     echo
     read -r -p "  是否启用自定义 DNS？[Y/n]： " answer || return 1
     answer="${answer:-y}"
@@ -1545,7 +1545,7 @@ choose_install_dns() {
                 current="$(dns_value prompt)" || current=""
             fi
             if [[ -z "$current" ]]; then
-                read -r -p "  当前 DNS 配置不一致，请明确输入新的 DNS IP： " DNS_IP || return 1
+                read -r -p "  无法确认当前 DNS，请输入新 IP（必填）： " DNS_IP || return 1
                 [[ -n "$DNS_IP" ]] || return 1
             else
                 [[ "$current" =~ ^[0-9a-fA-F:.]+$ ]] || current="1.1.1.1"
@@ -1557,12 +1557,12 @@ choose_install_dns() {
                 return 1
             }
             CUSTOM_DNS_ENABLED=yes
-            ui_field "当前地址" "$DNS_IP" 1
+            ui_field "所选地址" "$DNS_IP" 36
             ;;
         [Nn]|[Nn][Oo])
             DNS_IP=""
             CUSTOM_DNS_ENABLED=no
-            ui_field "DNS 配置" "使用宿主机的系统 DNS" 36
+            ui_field "所选方式" "使用宿主机的系统 DNS" 36
             ;;
         *)
             red "请输入 y 或 n，直接回车默认启用自定义 DNS。"
@@ -1706,7 +1706,7 @@ for index,inst in enumerate(instances,1):
             sys.exit(f"实例 {index} 的节点配置格式错误。")
         override=node.get("kernel")
         if override is not None and (not isinstance(override,dict) or override.get("custom_config")):
-            sys.exit("节点 %s 的 kernel 覆盖与统一 DNS 冲突，保持原配置" % node.get("node_id","?"))
+            sys.exit("节点 %s 的独立 kernel 配置与统一 DNS 冲突，已保留原配置。" % node.get("node_id","?"))
     if k.get("custom_config") and k["custom_config"] not in [prefix+n for n in names.values()]:
         sys.exit("检测到外部 custom_config，已停止以避免覆盖")
     original_ref=k.get("custom_config") or parent_ref
@@ -1796,16 +1796,16 @@ for kind,name in names.items():
         updated[kind]=previous
     except (OSError,ValueError,TypeError,KeyError,AttributeError):
         sys.exit(f"{name} 的 DNS 上游不明确，已保留原文件。")
-if (base/"unlock-resolv.conf").is_symlink(): sys.exit("解析文件为符号链接")
+if (base/"unlock-resolv.conf").is_symlink(): sys.exit("unlock-resolv.conf 是符号链接，已停止写入。")
 if (base/"unlock-resolv.conf").exists() and referenced:
     import ipaddress
     rows=(base/"unlock-resolv.conf").read_text().split()
     try:
         if len(rows)!=2 or rows[0]!="nameserver": raise ValueError
         ipaddress.ip_address(rows[1])
-    except ValueError: sys.exit("解析文件含自定义内容或格式异常，拒绝覆盖。")
+    except ValueError: sys.exit("DNS 解析文件含自定义内容或格式异常，未覆盖。")
 if (base/"unlock-resolv.conf").exists() and not referenced and ip:
-    sys.exit("解析文件未被节点配置引用，拒绝覆盖。")
+    sys.exit("节点未引用 DNS 解析文件，未覆盖该文件。")
 if ip:
     write(base/"unlock-resolv.conf","nameserver "+ip)
 else:
@@ -1853,12 +1853,12 @@ generate_config() {
         cp -- "$PROJECT_DIR/config/config.yml" "$previous" || return 1
     fi
     if ! node_config_python "$kernel"; then
-        red "配置生成失败。"
+        red "未生成新配置，原节点配置未被覆盖。"
         return 1
     fi
     sync_dns "$previous" || return 1
     python3 -I -m json.tool "$PROJECT_DIR/config/config.yml" >/dev/null || return 1
-    green "  节点配置生成完成。"
+    green "  节点配置已生成，JSON 格式检查通过。"
 }
 
 node_config_python() {
@@ -1881,7 +1881,7 @@ def ui_heading(label):
 try:
     if sys.argv[2]!="check": sys.stdin = open("/dev/tty", "r")
 except OSError:
-    print("无法访问终端，无法进行交互配置。", file=sys.stderr)
+    print("  无法访问 /dev/tty，请在交互式终端中配置节点。", file=sys.stderr)
     sys.exit(1)
 project = pathlib.Path(sys.argv[1])
 kernel = sys.argv[2]
@@ -2063,9 +2063,9 @@ def reserve_listener(used, node_id, protocol, data, listen="::"):
             continue
         shared = [n for n in nets if n in old_nets]
         if shared:
-            raise ValueError(f"端口冲突：节点 {old_id}（{old_label}，{old_ip}）与节点 {node_id}（{label}，{bind}）"
-                             f"同时监听 {'/'.join(shared)} {port}。请在 Xboard 更改其中一个节点的服务端口"
-                             "（server_port）后重试。正式配置未修改。")
+            raise ValueError(f"端口冲突。\n  节点 {old_id}（{old_label}，{old_ip}）与节点 {node_id}（{label}，{bind}）"
+                             f"同时监听 {'/'.join(shared)} {port}。\n  请在 Xboard 修改其中一个节点的端口"
+                             "（server_port）后重试。\n  正式配置未修改。")
     used.append([port, nets, str(bind), node_id, label])
 
 
@@ -2143,11 +2143,11 @@ def get_node_config(panel_url, token, node_id, node_type=None, *, timeout=20):
             if len(raw)>4*1024*1024: raise ValueError("面板响应超过 4 MiB")
             result = json.loads(raw.decode("utf-8"))
     except urllib.error.HTTPError as e:
-        raise ValueError(f"节点 {node_id} API 请求失败，HTTP {e.code}")
+        raise ValueError(f"节点 {node_id} 的面板请求失败（HTTP {e.code}）")
     except urllib.error.URLError:
-        raise ValueError(f"节点 {node_id} API 网络连接失败") from None
+        raise ValueError(f"节点 {node_id} 无法连接面板，请检查面板地址和网络。") from None
     except Exception as e:
-        raise ValueError(f"节点 {node_id} API 返回数据异常或超时（{type(e).__name__}）") from None
+        raise ValueError(f"节点 {node_id} 的面板响应异常或超时（{type(e).__name__}）") from None
     finally:
         signal.setitimer(signal.ITIMER_REAL,0)
         signal.signal(signal.SIGALRM,previous)
@@ -2193,7 +2193,7 @@ def select_kernel(cfg, preferred):
     if net.lower().strip() in ("xhttp","splithttp"):
         if net not in ("xhttp","splithttp") or cfg["protocol"] not in ("vmess","vless","trojan"):
             raise ValueError("请使用小写 network=xhttp/splithttp，搭配 VMess、VLESS 或 Trojan")
-        print("XHTTP 传输，自动使用 Xray")
+        print("  内核选择  XHTTP 传输需使用 Xray，已自动选择。")
         return "xray"
     return preferred
 
@@ -2285,9 +2285,9 @@ def _active_panel_cert(config, sni="",*,local=False):
     cert = config.get("cert_config")
     mode = _panel_cert_mode(cert,local=local)
     if not mode:
-        raise ValueError("该入站需要 TLS 证书。请填写有效的 cert_config.cert_mode，或移除 cert_config 并在本地配置证书。")
+        raise ValueError("此入站需要 TLS 证书，请填写有效的 cert_config.cert_mode。\n  如需在本地配置证书，请先移除 cert_config。")
     if mode=="none":
-        raise ValueError("该入站需要 TLS 证书，不能使用 cert_mode=none。请配置有效证书，或移除 cert_config 并在本地配置证书。")
+        raise ValueError("此入站需要 TLS 证书，不能使用 cert_mode=none。\n  请配置有效证书，或移除 cert_config 后在本地配置。")
     domain = str(cert.get("domain") or "").strip()
     if mode in ("http","dns","self"): check_domain(cert.get("domain"),mode)
     if mode == "self":
@@ -2349,7 +2349,7 @@ def validate_pair(crt,key,sni,min_seconds=0):
     start=run("x509","-in",crt,"-noout","-startdate").decode().split("=",1)[1]
     if ssl.cert_time_to_seconds(start)>time.time(): raise ValueError("证书尚未生效")
     if not sni:
-        print("未提供 SNI，仅验证密钥及有效期。")
+        print("  未提供 SNI，本次仅校验证书与私钥是否匹配及证书有效期。")
         return
     try:
         ipaddress.ip_address(sni)
@@ -2409,8 +2409,8 @@ def decide_certificate(config, kernel):
         supported = ", ".join(sorted(KERNEL_PROTOCOLS[kernel]))
         return (
             "UNKNOWN",
-            f"{kernel} 内核不支持协议 {protocol!r}；"
-            f"该内核在 Xboard-Node 1.13 中注册的协议为：{supported}"
+            f"{kernel} 内核不支持协议 {protocol!r}。\n  "
+            f"Xboard-Node 1.13 中该内核支持的协议如下。\n    {supported}"
         )
     if config.get("protocol") != protocol:
         return "UNKNOWN","protocol 必须与后端注册名一致"
@@ -2503,7 +2503,7 @@ def requires_local_cert(config, kernel):
         if mode not in ("","none") or (not mode and c and (c.get("cert_file") or c.get("cert_content"))):
             raise ValueError("该入站无需证书，但面板下发了启用的 cert_config，请先移除以防后端额外申请")
         if c is not None and "cert_mode" in c and not mode:
-            print('提示：cert_config.cert_mode 为空。该节点无需证书，将继续配置。建议移除 cert_config 或将 cert_mode 设为 "none"。', file=sys.stderr)
+            print('  cert_config.cert_mode 为空。此节点无需证书，将继续配置。\n  建议移除 cert_config 或将 cert_mode 设为 "none"。', file=sys.stderr)
         return False,sni
     # 面板 cert_config 优先于本地 cert 配置，必须确认字段完整且域名匹配。
     panel_cert, panel_mode = _active_panel_cert(config, sni)
@@ -2511,8 +2511,8 @@ def requires_local_cert(config, kernel):
         c=config["cert_config"]
         if config.get("protocol")=="vmess" and panel_mode=="self": raise ValueError("VMess 不使用自签证书")
         check_panel_pair(c,panel_mode,sni or c.get("domain",""))
-        print(ui_tint(f"  面板证书配置已核对（{panel_mode}），跳过本地申请。","36"))
-        print("  实际签发结果需在启动后验证。")
+        print(ui_tint(f"  面板证书配置已核对（{panel_mode}），跳过本地申请。","32"))
+        print("  请在启动后确认实际签发或加载结果。")
         return False, sni
     return True, sni
 
@@ -2526,17 +2526,17 @@ def _ask_cert_domain(default_domain, mode, previous_domain=""):
     while True:
         domain = ask(f"  证书域名 [{default_domain or '必填'}]： ", default_domain)
         if not domain:
-            print("证书域名不能为空，请重新输入。按 Ctrl+C 可取消。")
+            print("  证书域名不能为空，请重新输入。按 Ctrl+C 可取消。")
             continue
         try:
             check_domain(domain, mode)
         except ValueError as exc:
-            print(f"{exc}，请重新输入。")
+            print(f"  {exc}，请重新输入。")
             continue
         if expected_name and not _domain_covers_sni(domain, expected_name):
             print(
-                f"域名不匹配：证书域名 {domain} 无法覆盖节点 SNI {default_domain}。"
-                "请填写与节点 SNI 一致的域名，或能覆盖该 SNI 的一级通配符域名。"
+                f"  证书域名  {domain}\n  节点 SNI  {default_domain}\n"
+                "  域名不匹配。请填写与 SNI 一致的域名。\n  支持通配符时，也可填写能覆盖该 SNI 的一级通配符域名。"
             )
             continue
         return domain
@@ -2550,7 +2550,7 @@ def make_cert(node_id, default_domain="",protocol="",explicit_sni="",previous_do
         try:
             validate_pair(existing_cert,existing_key,default_domain,86400)
         except (ValueError, OSError, subprocess.SubprocessError):
-            print("  现有证书未通过校验，请重新配置。\n  请核对证书与私钥是否匹配、有效期和 SNI。")
+            print("  现有证书未通过校验，请重新配置。\n  请核对私钥、证书有效期（至少还需 24 小时）和 SNI。")
         else:
             print(f"  节点 {node_id} 已有符合 SNI 的证书，不会自动复用。\n  如需使用，请选择 4 并指定文件。")
     print()
@@ -2559,31 +2559,31 @@ def make_cert(node_id, default_domain="",protocol="",explicit_sni="",previous_do
         print(("  面板 SNI  " if explicit_sni else "  节点地址  ")+ui_tint(default_domain,"1"))
         print()
     ui_item(1, "HTTP-01 自动申请")
-    print("      域名须指向本机，公网 TCP 80 须直达或转发至验证端口。")
+    print("      域名须指向本机。公网 TCP 80 须直达\n      或转发至本机验证端口。")
     ui_item(2, "DNS-01 自动申请")
     print("      需要 DNS 服务商的 API 凭据，无需开放 80 端口。")
     ui_item(3, "自签名证书")
-    print("      VMess 请选 1、2 或 4。" if protocol=="vmess" else
+    print("      VMess 不能使用自签名证书，请选 1、2 或 4。" if protocol=="vmess" else
           "      严格校验时，客户端需提前信任此证书。")
     ui_item(4, "使用已有证书和私钥")
-    print("      请填写证书和私钥的绝对路径。")
+    print("      请填写宿主机上的证书和私钥绝对路径。")
     while True:
-        mode = ask("  请选择证书方式 [1]： ", "1")
+        mode = ask("\n  请选择证书方式 [1]： ", "1")
         if mode in {"1", "2"} and is_ip_name(default_domain):
             if explicit_sni:
-                print("面板 SNI 为 IP。请使用已有 IP 证书，或将 SNI 改为域名后再申请。")
+                print("  面板 SNI 为 IP，无法用所选方式申请。\n  请选 4 使用已有 IP 证书，或将 SNI 改为域名后再申请。")
                 continue
-            print("面板只返回了 IP。请手动填写域名，并确认客户端使用该域名作为 SNI。")
+            print("  面板只返回了 IP，请确认客户端使用所填域名作为 SNI。")
             default_domain = ""
         if mode in {"1", "2", "3", "4"}:
             break
-        print("输入无效，请输入 1、2、3 或 4。")
+        print("  无效选项，请输入 1–4。")
     if mode == "1":
         domain = _ask_cert_domain(default_domain, "http", previous_domain)
         port = ask("  HTTP-01 本机监听端口 [80]： ", "80")
         if any(ord(ch)>127 for ch in port) or not port.isdecimal() or len(port)>5 or not (1 <= int(port) <= 65535):
-            raise ValueError("HTTP 验证端口无效")
-        email = ask("  ACME 通知邮箱（可留空）：", "")
+            raise ValueError("HTTP-01 验证端口无效，请输入 1–65535 的整数。")
+        email = ask("  ACME 通知邮箱（可留空）： ", "")
         cert = {
             "cert_mode": "http",
             "auto_tls": True,
@@ -2595,24 +2595,24 @@ def make_cert(node_id, default_domain="",protocol="",explicit_sni="",previous_do
         return cert
     if mode == "2":
         domain = _ask_cert_domain(default_domain, "dns", previous_domain)
-        email = ask("  ACME 通知邮箱（可留空）：", "")
+        email = ask("  ACME 通知邮箱（可留空）： ", "")
         ui_heading("DNS 服务商")
         ui_item(1, "Cloudflare")
         ui_item(2, "AliDNS")
-        provider = ask("  请选择 [1]： ", "1")
+        provider = ask("\n  请选择 DNS 服务商 [1]： ", "1")
         if provider == "1":
             provider_name = "cloudflare"
             env = {
-                "CLOUDFLARE_DNS_API_TOKEN": ask_secret("  Cloudflare API Token：")
+                "CLOUDFLARE_DNS_API_TOKEN": ask_secret("  Cloudflare API Token（输入时不显示）： ")
             }
         elif provider == "2":
             provider_name = "alidns"
             env = {
-                "ALICLOUD_ACCESS_KEY_ID": ask_secret("  AliDNS AccessKey ID："),
-                "ALICLOUD_ACCESS_KEY_SECRET": ask_secret("  AliDNS AccessKey Secret：")
+                "ALICLOUD_ACCESS_KEY_ID": ask_secret("  AliDNS AccessKey ID（输入时不显示）： "),
+                "ALICLOUD_ACCESS_KEY_SECRET": ask_secret("  AliDNS AccessKey Secret（输入时不显示）： ")
             }
         else:
-            raise ValueError("不支持的 DNS 服务商")
+            raise ValueError("无效的 DNS 服务商编号，请输入 1 或 2。")
         if not domain or any(not v for v in env.values()):
             raise ValueError("DNS-01 的域名和 API 凭据不能为空")
         cert = {
@@ -2633,8 +2633,8 @@ def make_cert(node_id, default_domain="",protocol="",explicit_sni="",previous_do
             "domain": domain
         }
     if mode == "4":
-        source_cert = ask("  宿主机证书文件完整路径：")
-        source_key = ask("  宿主机私钥文件完整路径：")
+        source_cert = ask("  宿主机证书文件绝对路径： ")
+        source_key = ask("  宿主机私钥文件绝对路径： ")
         if not source_cert or not source_key:
             raise ValueError("证书和私钥路径不能为空")
         cert_src = pathlib.Path(source_cert)
@@ -2654,7 +2654,7 @@ def make_cert(node_id, default_domain="",protocol="",explicit_sni="",previous_do
         cert_target.chmod(0o644)
         key_target.chmod(0o600)
         validate_pair(cert_target,key_target,default_domain)
-        print("文件证书为当前副本；原证书续期后需通过原证书配置流程更新。")
+        print("  已校验证书和私钥副本。原证书续期后，请重新导入。")
         return {
             "cert_mode": "file",
             "cert_file": f"/etc/xboard-node/certs/{node_id}/fullchain.pem",
@@ -2737,17 +2737,17 @@ def status_check():
                 print(f"  运行内核  {kind}\n  本地证书  {local_mode or '未指定'}")
                 if local_mode in ("file","content"): check_panel_pair(cert,local_mode,cert.get("domain",""))
                 if machine:
-                    print("机器模式仅完成本地检查，无法通过普通节点接口确认远端。")
+                    print("  检查范围  仅完成本地检查\n  远端状态  机器模式无法通过普通节点接口核实。")
                     failed+=1
                     continue
                 if not nid or not panel.get("url") or not panel.get("token"):
-                    print("未取得普通节点面板凭据或节点 ID，仅完成本地检查；无法确认远端。")
+                    print("  检查范围  仅完成本地检查\n  远端状态  缺少面板凭据或节点 ID，无法核实。")
                     failed+=1
                     continue
                 remote=get_node_config(panel["url"],panel["token"],nid,n.get("node_type") if nodes else panel.get("node_type"))
                 actual=select_kernel(remote,kind)
                 if actual!=kind: raise ValueError("XHTTP 需要切换到 Xray")
-                print("当前面板协议",remote.get("protocol"),"TLS",remote.get("tls","默认"))
+                print("  面板协议 ",remote.get("protocol"),"\n  面板 TLS ",remote.get("tls","默认"))
                 need,sni=requires_local_cert(remote,actual)
                 reserve_listener(listeners, nid, remote["protocol"], remote,
                                  remote.get("listen_ip") if actual == "xray" else "::")
@@ -2763,7 +2763,7 @@ def status_check():
                         sni=cert.get("domain") or sni
                     _active_panel_cert({"cert_config":cert},sni,local=True)
                     check_panel_pair(cert,mode,sni or cert.get("domain",""))
-                print("证书来源", "本地" if need else "面板",mode,"校验名称",sni or active.get("domain") or "未指定")
+                print("  证书来源 ", "本地" if need else "面板",mode,"\n  校验名称 ",sni or active.get("domain") or "未指定")
                 if mode in ("self","http","dns"):
                     cache=cert.get("cert_dir")
                     if not cache:
@@ -2779,15 +2779,15 @@ def status_check():
                     pair=[folder/"cert.pem",folder/"key.pem"]
                     if any(p.exists() for p in pair):
                         validate_pair(*pair,sni or active.get("domain",""))
-                        print("缓存证书与私钥、有效期及指定名称校验通过。")
+                        print("  缓存证书  校验通过，已核对私钥、有效期及提供的名称。")
                     else:
-                        print("没有可核对的缓存证书，请在节点启动后确认实际签发结果。")
+                        print("  缓存证书  暂无可核对的证书，请在节点启动后确认签发结果。")
                         failed+=1
             except Exception as exc:
                 failed+=1
-                print(f"{subject} 检查未通过：{exc}",file=sys.stderr)
-    if failed and has_machine: raise ValueError(f"{failed} 项需要核对，未修改配置。")
-    if failed: raise ValueError(f"{failed} 个节点需要核对，未修改配置。")
+                print(f"  {subject} 检查未通过。\n  原因      {exc}",file=sys.stderr)
+    if failed and has_machine: raise ValueError(f"\n  {failed} 项需要核对，未修改配置。")
+    if failed: raise ValueError(f"\n  {failed} 个节点需要核对，未修改配置。")
 
 if kernel=="check":
     try: status_check()
@@ -2797,7 +2797,7 @@ if kernel=="check":
 try:
     kernels=[]
     # 每次重新生成配置时，面板地址和 Token 均由用户重新输入。
-    panel_url = ask("  请输入面板地址：")
+    panel_url = ask("  面板地址（http:// 或 https://）： ")
     if not panel_url or not panel_url.startswith(("http://", "https://")):
         raise ValueError("面板地址必须以 http:// 或 https:// 开头")
     validate_panel_url(panel_url)
@@ -2805,7 +2805,7 @@ try:
     if not panel_token:
         raise ValueError("Token 不能为空")
     # 节点数量默认 1。
-    count_text = ask("  请输入节点数量 [1]： ", "1")
+    count_text = ask("  请输入节点数量（1–30）[1]： ", "1")
     if any(ord(ch)>127 for ch in count_text) or not count_text.isdecimal() or len(count_text)>2 or not (1 <= int(count_text) <= 30):
         raise ValueError("节点数量必须为 1–30")
     count = int(count_text)
@@ -2814,18 +2814,18 @@ try:
     listeners = []
     for i in range(count):
         while True:
-            node_text = ask(f"  请输入第 {i+1} 个节点 ID：")
+            node_text = ask(f"  请输入第 {i+1} 个节点 ID： ")
             if not node_text or any(ord(ch)>127 for ch in node_text) or not node_text.isdecimal() or len(node_text)>19 or not 0 < int(node_text) <= 2**63-1:
-                print("节点 ID 必须为正整数。")
+                print("  节点 ID 须为正整数，最大为 9223372036854775807。")
                 continue
             node_id = int(node_text)
             if node_id in node_ids:
-                print("节点 ID 不能重复。")
+                print("  此节点 ID 已填写，请输入其他 ID。")
                 continue
             break
         node_ids.append(node_id)
         node = {"node_id": node_id}
-        print(ui_tint(f"\n  正在从 Xboard 查询节点 {node_id} 配置……","36"))
+        print(ui_tint(f"\n  正在从 Xboard 查询节点 {node_id} 的配置…","36"))
         node_config = get_node_config(panel_url, panel_token, node_id)
         chosen=select_kernel(node_config,kernel)
         protocol=node_config["protocol"]
@@ -2879,7 +2879,7 @@ try:
                             check_name=identity["domain"]
                         validate_pair(cache/"cert.pem",cache/"key.pem",check_name,86400 if mode=="self" else 0)
                     except (ValueError,subprocess.SubprocessError):
-                        print("缓存密钥、有效期或域名校验失败，清理该节点的运行缓存。")
+                        print("  缓存证书与私钥、有效期或域名校验未通过。\n  正在清理该节点的证书缓存（cert.pem、key.pem）。")
                         for name in ("cert.pem","key.pem"):
                             if (cache/name).is_file(): (cache/name).unlink()
             node["cert"]=cert
@@ -2920,7 +2920,7 @@ try:
             pass
         raise
 except Exception as e:
-    print(f"\n配置生成失败：{e}", file=sys.stderr)
+    print(f"\n  配置生成失败。\n  原因      {e}", file=sys.stderr)
     sys.exit(1)
 PY
 }
@@ -2935,10 +2935,10 @@ _backup_all() (
     local initial_files current_files
     initial_files="$(restore_target_state)" || return 1
     config_state || { red "配置无效，拒绝生成不可恢复的备份。"; return 1; }
-    check_local_cert_refs "$PROJECT_DIR/config/config.yml" || yellow "本地文件证书存在异常；备份用于人工修复，不代表可直接运行。"
+    check_local_cert_refs "$PROJECT_DIR/config/config.yml" || yellow "  本地证书检查未通过。"$'\n'"  备份可用于手动修复，恢复后不一定能直接运行。"
     local unsafe_entry
     unsafe_entry="$(find "$PROJECT_DIR/config" \( -type l -o \( ! -type f ! -type d \) -o -type f -links +1 \) -print -quit)" || return 1
-    [[ -z "$unsafe_entry" ]] || { red "配置目录存在符号链接、硬链接或特殊文件：$unsafe_entry；请先处理后再备份。"; return 1; }
+    [[ -z "$unsafe_entry" ]] || { red "配置目录存在符号链接、硬链接或特殊文件，请先处理后再备份。"$'\n'"  路径  $unsafe_entry"; return 1; }
     local stamp archive draft
     stamp="$(date +%Y%m%d-%H%M%S-%N)" || return 1
     archive="$PROJECT_DIR/backup/xboard-node-backup-${stamp}.tar.gz"
@@ -2962,12 +2962,12 @@ _backup_all() (
     [[ "$current_files" == "$initial_files" ]] || { red "备份期间配置目录发生变化，未发布备份包。"; return 1; }
     # 同目录创建硬链接，归档完整后才对恢复菜单可见，同名文件不会被覆盖。
     ln -T -- "$draft" "$archive" || { red "无法保存备份，请检查文件系统及同名文件。"; return 1; }
-    green "备份完成："
-    echo "$archive"
+    green "  备份完成，校验通过。"
+    echo "  $archive"
     echo
     ui_heading "备份内容"
-    echo "  compose.yml"
-    echo "  config/（包括配置文件、证书及 DNS）"
+    echo "  compose.yml（容器配置）"
+    echo "  config/（节点配置、证书和 DNS 文件）"$'\n'"  旧版项目若挂载了根目录的 sing_origin.json，也会一并备份。"$'\n'"  备份可能含 Token 和私钥，请妥善保管。"
 )
 
 # -------------------- DNS 管理 --------------------
@@ -2975,7 +2975,7 @@ dns_status() {
     local current
     current="$(dns_value current)" || { red "无法读取当前 DNS 配置。"; return 1; }
     if [[ "$current" != unconfigured ]] && ! xb_root_mount "$PROJECT_DIR" && ! check_compose_mounts >/dev/null; then
-        red "  DNS 配置与 Compose 挂载不一致。"; return 1
+        red "  DNS 配置或 Compose 挂载检查未通过，请核对上方原因。"; return 1
     fi
     if [[ "$current" == unconfigured ]]; then
         ui_field "DNS 配置" "尚未配置" 33
@@ -2991,7 +2991,7 @@ set_custom_dns() { xb_locked _set_custom_dns; }
 _set_custom_dns() {
     local current
     if ! current="$(dns_value prompt)"; then
-        yellow "当前 DNS 配置不一致。请明确输入新 IP；不会自动采用默认值。"
+        yellow "  无法确认当前 DNS 配置，请输入新 IP。此处没有默认值。"
         read -r -p "  请输入 DNS 解锁 IP： " DNS_IP || return 1
         [[ -n "$DNS_IP" ]] || return 1
     else
@@ -3010,7 +3010,7 @@ _set_custom_dns() {
 disable_custom_dns() { xb_locked _disable_custom_dns; }
 _disable_custom_dns() {
     local answer
-    read -r -p "  确认停用自定义 DNS，改用宿主机的系统 DNS？[y/N]： " answer || return 0
+    read -r -p "  改用宿主机的系统 DNS。配置变化时会重建运行中的容器。"$'\n'"  停用自定义 DNS（回车取消）？ [y/N]： " answer || return 0
     [[ "$answer" =~ ^[Yy]([Ee][Ss])?$ ]] || return 0
     DNS_IP=""
     CUSTOM_DNS_ENABLED=no
@@ -3033,10 +3033,10 @@ manage_custom_dns() {
         echo
         read -r -p "  请选择 [0-2]： " choice || return 1
         case "$choice" in
-            1) set_custom_dns || red "DNS 设置失败。"; pause ;;
-            2) disable_custom_dns || red "切换到系统 DNS 失败。"; pause ;;
+            1) set_custom_dns || red "未能应用自定义 DNS，请核对输入的 IP 和配置检查结果。"; pause ;;
+            2) disable_custom_dns || red "未能切换到系统 DNS，请核对宿主机解析文件和容器挂载。"; pause ;;
             0) return 0 ;;
-            *) red "无效选择。"; pause ;;
+            *) red "无效选项，请输入 0–2。"; pause ;;
         esac
     done
 }
@@ -3049,14 +3049,14 @@ verify_dns_container() {
         return 0
     fi
     if [[ -z "$tracked_id" || "${id:-}" != "$tracked_id" ]]; then instance_conflict=yes; fi
-    red "DNS 核验期间容器实例或运行状态已变化，无法确认结果。"
+    red "DNS 核验未通过。容器实例或运行状态已变化，无法确认结果。"
     return 1
 }
 
 change_dns() {
     local expected=/etc/resolv.conf
     if ! xb_root_mount "$PROJECT_DIR" && ! check_compose_mounts >/dev/null; then
-        yellow "原挂载检查未通过，将尝试重新生成。若操作失败，回滚后仍需检查原挂载。"
+        yellow "  原挂载检查未通过，将尝试重新生成。"$'\n'"  如本次操作失败，回滚后仍需检查原挂载。"
     fi
     local stage="$work/staged" plan
     tx_stage "$stage" || return 1
@@ -3074,7 +3074,7 @@ change_dns() {
         *) red "无法确认 DNS 配置变化，操作已取消。"; return 1 ;;
     esac
     if [[ "$original" == running ]]; then
-        blue "  正在自动重建 Xboard-Node 容器并检查 DNS…"
+        blue "  正在重建 Xboard-Node 容器，随后将核验 DNS 配置…"
         tx_stop_original || return 1
     else
         verify_original_container || return 1
@@ -3103,15 +3103,15 @@ sys.exit(0 if parse(sys.argv[1])==parse(sys.argv[2]) else 1)
 PY_RESOLV_COMPARE
         then
             if [[ "$CUSTOM_DNS_ENABLED" == no ]] && ! cmp -s "$expected" "$work/resolv.expected"; then
-                yellow "宿主机 resolver 在检测期间变化，请重新核对 DNS 运行状态。"
+                yellow "  核验期间宿主机的 resolv.conf 已变化，当前结果无法确认。"$'\n'"  请重新核对容器内的 DNS 配置。"
                 return 0
             fi
-            red "容器内 resolv.conf 与目标不一致"; return 1
+            red "DNS 核验未通过。容器内的 resolv.conf 与目标配置不一致。"; return 1
         fi
-        green "容器已自动重建，容器内 resolv.conf 与目标文件一致。"
+        green "  容器已重建，容器内的 resolv.conf 与目标配置一致。"
         ui_note 36 "说明" "实际使用的上游 DNS 仍需通过节点流量验证。"
     else
-        green "  DNS 配置已保存，节点未运行，下次启动时生效。"
+        green "  DNS 配置已保存。节点未运行，将在下次启动时生效。"
     fi
 }
 
@@ -3121,9 +3121,9 @@ show_version() {
     if command -v docker >/dev/null 2>&1; then
         local image_name image_id
         image_name="$(timeout --kill-after=2s 5s docker inspect --type container --format '{{.Config.Image}}' "$CONTAINER" 2>/dev/null || true)"
-        ui_field "容器镜像" "${image_name:-未运行/未创建}"
+        ui_field "容器镜像" "${image_name:-未查到镜像信息}"
         if image_id="$(timeout --kill-after=2s 5s docker inspect --type container --format '{{.Image}}' "$CONTAINER" 2>/dev/null)" && [[ -n "$image_id" ]]; then
-            printf '  运行容器镜像 ID\n    %s\n' "$image_id"
+            printf '  容器使用的镜像 ID\n    %s\n' "$image_id"
         fi
         if image_id="$(timeout --kill-after=2s 5s docker image inspect "$IMAGE" --format '{{.Id}}' 2>/dev/null)" && [[ -n "$image_id" ]]; then
             printf '  本地标签镜像 ID\n    %s\n' "$image_id"
@@ -3143,14 +3143,14 @@ list_backups() {
     check_managed_paths backup || return 1
     ui_field "备份目录" "$backup_dir"
     if [[ ! -d "$backup_dir" ]]; then
-        yellow "尚无备份目录。"
+        yellow "  暂无备份目录。可选 1 创建首份备份。"
         return 0
     fi
     local listing stamp name summary
     listing="$(backup_rows "$backup_dir")" || return 1
-    if [[ -z "$listing" ]]; then yellow "尚无备份。"; return 0; fi
+    if [[ -z "$listing" ]]; then yellow "  该目录下没有备份包。"; return 0; fi
     while IFS=$'\t' read -r stamp name summary; do
-        printf '%s  %s\n' "$summary" "$name"
+        printf '  %s\n    %s\n' "$summary" "$name"
     done <<< "$listing"
 }
 
@@ -3200,7 +3200,7 @@ try:
             servers=document["dns"]["servers"]
             if not isinstance(servers,list) or sum(isinstance(v,dict) and v.get("tag")=="unlock-dns" for v in servers)!=1:
                 raise ValueError("根目录 DNS 文件没有唯一的 unlock-dns 标签")
-    print('备份包路径及文件类型校验通过。')
+    print('  备份包内的路径和文件类型检查通过。')
 except Exception as exc:
     print('备份包校验失败：'+str(exc),file=sys.stderr)
     sys.exit(1)
@@ -3231,7 +3231,7 @@ _restore_backup() {
     require_tools tar python3 find timeout sort sha256sum || return 1
     local backup_dir="$PROJECT_DIR/backup"
     check_managed_paths backup || return 1
-    [[ -d "$backup_dir" ]] || { yellow "没有备份目录。"; return 1; }
+    [[ -d "$backup_dir" ]] || { yellow "  尚无备份目录，请先创建备份。"; return 1; }
     local file base
     local listing
     for file in "$backup_dir"/*.tar.gz "$backup_dir"/*.tgz; do
@@ -3245,10 +3245,10 @@ _restore_backup() {
     while IFS=$'\t' read -r stamp backup_name summary; do
         archives+=("$backup_name")
     done <<< "$listing"
-    ui_heading "可用备份"
+    ui_heading "可用备份（按修改时间从新到旧）"
     local i=1
     for f in "${archives[@]}"; do ui_item "$i" "$f"; ((i+=1)); done
-    read -r -p "  请输入备份编号（输入 0 取消，不能留空）： " choice || return 1
+    read -r -p $'\n  请输入备份编号（必填，输入 0 取消）： ' choice || return 1
     [[ "$choice" =~ ^[0-9]{1,9}$ ]] || { red "请输入 1 至 9 位数字，输入 0 可取消恢复。"; return 1; }
     choice=$((10#$choice))
     # 返回 2 表示用户主动取消；上层菜单不应再额外 pause。
@@ -3261,7 +3261,7 @@ _restore_backup() {
     local initial_target
     initial_target="$(restore_target_state)" || return 1
     validate_backup_archive "$archive" || return 1
-    read -r -p "  恢复「${archive##*/}」将覆盖当前 Compose、节点配置及 DNS 文件，确认继续？[y/N]： " confirm || return 1
+    read -r -p "  所选备份"$'\n'"    ${archive##*/}"$'\n'"  将覆盖 compose.yml 和 config/（配置、证书及 DNS）。"$'\n'"  config/ 中未包含在备份内的文件也将被移除。"$'\n'"  backup/ 下的备份包会保留。"$'\n'"  确认恢复？[y/N]： " confirm || return 1
     [[ "$confirm" == RESTORE || "$confirm" =~ ^[Yy]([Ee][Ss])?$ ]] || return 2
     require_docker || return 1
     transaction restore_files "$archive" "$selected_stamp" "$initial_target"
@@ -3314,9 +3314,9 @@ restore_files() {
     ( PROJECT_DIR="$tmp"; xb_prepare_import ) || return 1
     validate_config_file "$tmp/config/config.yml" >/dev/null && check_local_cert_refs "$tmp/config/config.yml" "" "$work/cache-pairs.json" || return 1
     ( PROJECT_DIR="$tmp"; check_compose_mounts ) || return 1
-    local prompt="节点未运行，回车仅恢复文件。是否同时重建并启动容器？"
+    local prompt="节点未运行。回车或输入 n 仅恢复文件。"$'\n'"  是否同时重建并启动容器？"
     if [[ "$original" == running ]]; then
-        prompt="节点运行中，恢复需要重建容器。回车将取消恢复。确认继续？"
+        prompt="节点正在运行，恢复需要重建容器。回车或输入 n 将取消恢复。"$'\n'"  确认恢复并重建容器？"
     fi
     read -r -p "  $prompt [y/N]： " answer || { red "输入中断，未恢复备份。"; return 1; }
     case "$answer" in
@@ -3345,8 +3345,8 @@ restore_files() {
     tx_patch commit "$tmp" "${items[@]}" || return 1
     compose config -q || return 1
     if [[ "$answer" =~ ^[Yy]([Ee][Ss])?$ ]]; then apply_container || return 1; fi
-    if [[ "$answer" =~ ^[Yy]([Ee][Ss])?$ ]]; then green "备份文件已恢复，容器运行状态已检查。"
-    else yellow "备份文件已恢复，尚未启动验证。"; fi
+    if [[ "$answer" =~ ^[Yy]([Ee][Ss])?$ ]]; then green "  备份已恢复，容器已启动并通过运行状态检查。"
+    else yellow "  已恢复备份文件，尚未启动容器验证。"; fi
 }
 
 certificate_status_check() {
@@ -3355,7 +3355,7 @@ certificate_status_check() {
     local cfg="$PROJECT_DIR/config/config.yml"
     [[ -f "$cfg" ]] || { yellow "尚未生成配置。"; return 1; }
     node_config_python check || {
-        yellow "请按上方提示核对相关节点。仅在需要重新生成配置时使用菜单 1。"
+        yellow "  请核对上方未确认或未通过的项目。"$'\n'"  只有需要重新生成配置时，才使用主菜单 1。"
         return 1
     }
 
@@ -3365,13 +3365,13 @@ check_image_update() {
     require_docker || return 1
     ui_field "镜像标签" "$IMAGE"
     if timeout --kill-after=5s 60s docker manifest inspect "$IMAGE" >/dev/null 2>&1; then
-        green "远端镜像清单可访问：$IMAGE"
-        ui_note 36 "提示" "选择 2 可拉取并应用最新镜像。"
+        green "  远端镜像清单可访问。"
+        ui_note 36 "提示" "这里只检查远端清单是否可用，未比较镜像版本。" "选 2 拉取最新镜像。节点未运行时，下次启动生效。"
         return 0
     fi
     if timeout --kill-after=5s 60s docker buildx imagetools inspect "$IMAGE" >/dev/null 2>&1; then
-        green "远端镜像清单可访问：$IMAGE"
-        ui_note 36 "提示" "选择 2 可拉取并应用最新镜像。"
+        green "  远端镜像清单可访问。"
+        ui_note 36 "提示" "这里只检查远端清单是否可用，未比较镜像版本。" "选 2 拉取最新镜像。节点未运行时，下次启动生效。"
         return 0
     fi
     red "无法读取远端镜像清单，请检查网络、镜像仓库访问权限或镜像标签。"
@@ -3391,10 +3391,10 @@ version_upgrade_menu() {
         echo
         read -r -p "  请选择 [0-2]： " choice || return 1
         case "$choice" in
-            1) check_image_update || red "版本检查失败。"; pause ;;
-            2) update_image || red "升级失败。"; pause ;;
+            1) check_image_update || red "未能确认远端镜像清单是否可用。"; pause ;;
+            2) update_image || red "后端升级未完成，请核对镜像和容器状态。"; pause ;;
             0) return 0 ;;
-            *) red "无效选择。"; pause ;;
+            *) red "无效选项，请输入 0–2。"; pause ;;
         esac
     done
 }
@@ -3411,7 +3411,7 @@ backup_menu() {
         echo
         read -r -p "  请选择 [0-3]： " sub || return 1
         case "$sub" in
-            1) backup_all || red "备份失败。"; pause ;;
+            1) backup_all || red "未能创建备份，请检查配置和备份目录。"; pause ;;
             2) list_backups || red "备份列表读取失败。"; pause ;;
             3)
                 if restore_backup; then
@@ -3419,13 +3419,13 @@ backup_menu() {
                 else
                     rc=$?
                     if ((rc != 2)); then
-                        red "恢复失败。"
+                        red "备份恢复未完成，请核对上方校验结果和容器状态。"
                         pause
                     fi
                 fi
                 ;;
             0) return 0 ;;
-            *) red "无效选择。"; pause ;;
+            *) red "无效选项，请输入 0–3。"; pause ;;
         esac
     done
 }
@@ -3444,9 +3444,9 @@ advanced_menu() {
         case "$choice" in
             1) version_upgrade_menu || return $? ;;
             2) backup_menu || return $? ;;
-            3) certificate_status_check || red "协议 / TLS / 证书检查未通过。"; pause ;;
+            3) certificate_status_check || red "协议、TLS 与证书检查未全部通过。"; pause ;;
             0) return 0 ;;
-            *) red "无效选择。"; pause ;;
+            *) red "无效选项，请输入 0–3。"; pause ;;
         esac
     done
 }
@@ -3582,24 +3582,24 @@ status_node() {
     id="$(managed_container_id)" || return 1
     if [[ -z "$id" ]]; then yellow "未找到当前项目管理的节点容器。"; return 1; fi
     echo
-    ui_heading "节点容器状态"
+    ui_heading "节点容器状态（Docker）"
     timeout --kill-after=3s 15s docker ps -a --filter "id=$id"
 }
 
 logs_node() {
     require_docker || return 1
-    ui_heading "实时日志"
+    ui_heading "节点实时日志"
     local id rc=0 interrupted=0
     id="$(managed_container_id)" || return 1
     [[ -n "$id" ]] || { red "未找到当前项目管理的节点容器。"; return 1; }
-    ui_note 36 "日志" "按 Ctrl+C 停止查看日志。"
+    ui_note 36 "提示" "先显示最近 200 行，再跟随新日志。" "按 Ctrl+C 退出日志查看。"
     # interrupted 每次调用都初始化为 0，由 SIGINT 设置。Compose 对 Ctrl+C
     # 可能返回非 130，因此同时检查信号标志和退出码，其余错误原样返回。
     trap 'interrupted=1' INT
     docker logs -f --tail=200 "$id" || rc=$?
     trap - INT
     if ((interrupted || rc==130)); then
-        printf '\n已退出日志查看。\n'
+        printf '\n  已退出日志查看。\n'
         return 0
     fi
     return "$rc"
@@ -3610,9 +3610,9 @@ _update_image() {
     check_project || return 1
     require_docker || return 1
     echo
-    ui_note 33 "升级" "即将拉取最新镜像" "$IMAGE"
+    ui_note 33 "升级" "确认后将拉取最新镜像。" "$IMAGE" "镜像有更新时，运行中的节点将重建容器并检查运行状态。" "节点未运行时，仅更新镜像，下次启动时生效。"
     config_state || return 1
-    read -r -p "  确认更新？[y/N]： " confirm || return 1
+    read -r -p "  确认升级节点后端？[y/N]： " confirm || return 1
     [[ "$confirm" =~ ^[Yy]([Ee][Ss])?$ ]] || return 0
     transaction upgrade_image
 }
@@ -3621,7 +3621,7 @@ upgrade_image() {
     old_image="$original_tag"
     [[ -n "$old_image" ]] || old_image="$original_image"
     [[ -n "$old_image" ]] || {
-        red "未找到可回滚的本地镜像，拒绝执行升级。请先通过菜单 2 启动节点并确认当前镜像存在。"
+        red "未找到可回滚的本地镜像，已停止升级。"$'\n'"  请先通过主菜单 2 启动节点，并确认当前镜像存在。"
         return 1
     }
     check_compose_mounts || return 1
@@ -3644,17 +3644,17 @@ upgrade_image() {
     fi
     verify_original_container || return 1
     if [[ "$original" == running && "$expected_tag" == "$original_image" ]]; then
-        green "Xboard-Node 后端无需升级。"
+        green "  当前容器已在使用本次拉取的镜像，无需升级。"
         return 0
     fi
     if [[ "$original" != running ]]; then
-        green "镜像已就绪，节点下次启动时生效。"
+        green "  镜像已就绪。节点未运行，将在下次启动时生效。"
         return 0
     fi
     runtime_dirty=yes
     prepare_and_start yes || return 1
     wait_container_stable || return 1
-    green "Xboard-Node 后端升级完成。"
+    green "  Xboard-Node 后端升级完成，容器运行状态检查通过。"
 }
 
 # Recreating the container is handled by the existing restart operation.
@@ -3794,10 +3794,10 @@ print("\n".join(args))' "${EDITOR:-nano}")" || return 1
     mapfile -t editor <<< "$parsed"
     if ! command -v "${editor[0]:-}" >/dev/null 2>&1; then editor=(vi); fi
     require_tools "${editor[0]}" || return 1
-    yellow "保存后，运行中的 Xboard-Node 可能立即重载配置并重启该进程管理的全部节点。"
+    yellow "  正在编辑 config/config.yml 的副本。"$'\n'"  保存后，运行中的 Xboard-Node 可能立即重载配置，"$'\n'"  并重启该进程管理的全部节点。本次不保留自动备份。"
     "${editor[@]}" "$draft" || return 1
     if ! safe_regular "$draft" || ! validate_config_file "$draft" >/dev/null; then
-        red "配置文件格式检查失败。原配置未修改。"
+        red "配置副本的文件安全检查或格式校验未通过，原配置未修改。"
         return 1
     fi
     check_local_cert_refs "$draft" "$PROJECT_DIR/config" || return 1
@@ -3812,18 +3812,16 @@ print("\n".join(args))' "${EDITOR:-nano}")" || return 1
     fi
     chmod 600 "$draft" && paths_unchanged "$original_stamp" "$PROJECT_DIR/config/config.yml" &&
         mv -fT -- "$draft" "$PROJECT_DIR/config/config.yml" || return 1
-    green "配置文件格式检查通过。"
-    yellow "已保存配置，后端可能已自动重载。"
-    yellow "尚未验证运行，必要时通过菜单 4 重建容器。本次不保留自动备份。"
+    green "  配置格式检查通过，文件已保存。"
+    yellow "  后端可能已自动重载，尚未验证运行状态。"
+    yellow "  如需重建容器，请使用主菜单 4。本次不保留自动备份。"
 )
 
 show_config() {
     check_project || return 1
     [[ -f "$PROJECT_DIR/config/config.yml" ]] || return 1
     check_managed_paths config/sing_origin.json config/xray_origin.json || return 1
-    ui_note 33 "注意" "配置中可能含有面板 Token 和 API 密钥。"
-    read -r -p "  确认查看明文配置？[y/N]： " confirm || return 1
-    [[ "$confirm" =~ ^[Yy]([Ee][Ss])?$ ]] || return 0
+    ui_note 33 "注意" "配置可能含 Token 和密钥，请勿外传。"
     cat "$PROJECT_DIR/config/config.yml" || return 1
     local file
     for file in "$PROJECT_DIR/config/sing_origin.json" "$PROJECT_DIR/config/xray_origin.json"; do
@@ -3918,7 +3916,7 @@ for index,inst in enumerate(instances,1):
 CHECK
     check_local_cert_refs "$PROJECT_DIR/config/config.yml" || return 1
     dns_value current >/dev/null || return 1
-    green "Compose 配置及挂载检查通过。"
+    green "  Compose 配置及挂载检查通过。"
     echo
     return 0
 }
@@ -3939,11 +3937,11 @@ _remove_container_only() {
     require_docker || return 1
     selected_id="$(managed_container_id)" || return 1
     echo
-    yellow "此操作只删除 Docker 容器，不删除配置和项目文件。"
+    yellow "  仅移除节点容器。项目文件、证书、备份和管理命令均保留。"
     read -r -p "  确认停止并移除容器？[y/N]： " confirm || return 1
     [[ "$confirm" =~ ^[Yy]([Ee][Ss])?$ ]] || return 0
     remove_managed_container "$selected_id" || { red "无法确认容器已移除"; return 1; }
-    green "容器已移除，项目文件和管理命令保留。"
+    green "  节点容器已移除，项目文件和管理命令已保留。"
 }
 
 check_uninstall_files() {
@@ -3969,10 +3967,10 @@ _full_uninstall() {
     check_uninstall_files || return 1
     echo
     ui_heading "卸载 Xboard-Node" 31 >&2
-    ui_note 33 "移除" "将移除节点容器和 xbnode 管理命令。" \
-                     "是否删除项目目录需单独确认。"
+    ui_note 33 "移除" "将移除节点容器、xbnode 管理命令和管理器配置。" \
+                     "项目目录另行确认，Docker 镜像将保留。"
     if ! require_docker; then
-        yellow "无法确认容器状态。保留项目目录、节点配置和证书。"
+        yellow "  无法确认容器状态，将保留项目目录、节点配置、证书和备份。"
         read -r -p "  仅删除 xbnode 管理命令和管理配置？[y/N]： " offline || return 1
         [[ "$offline" =~ ^[Yy]([Ee][Ss])?$ ]] || return 2
         paths_unchanged "$files_before" "$MANAGER_BIN" "$MANAGER_CONFIG" && check_uninstall_files || return 1
@@ -3984,8 +3982,8 @@ _full_uninstall() {
     selected_id="$(managed_container_id)" || return 1
     local project_id current_project
     project_id="$(uninstall_project_id)" || return 1
-    ui_note 33 "注意" "回车保留目录，仍会移除容器和管理命令。"
-    read -r -p "  是否删除整个项目目录 $PROJECT_DIR？[y/N]： " delete_confirm || return 1
+    ui_note 33 "注意" "回车或输入 n 会保留项目目录。" "仍会移除容器、管理命令和管理器配置。" "输入 y 还会删除整个目录，包括配置、证书和备份。" "请先把需要保留的文件复制到目录外。"
+    read -r -p "  项目目录  $PROJECT_DIR"$'\n'"  是否删除整个项目目录？[y/N]： " delete_confirm || return 1
     case "$delete_confirm" in
         ""|[Nn]|[Nn][Oo]|[Yy]|[Yy][Ee][Ss]) ;;
         *) yellow "输入无效，已取消卸载。"; return 2 ;;
@@ -4004,7 +4002,7 @@ _full_uninstall() {
         fi
     fi
     paths_unchanged "$files_before" "$MANAGER_BIN" "$MANAGER_CONFIG" && check_uninstall_files || return 1
-    remove_managed_container "$selected_id" || { red "容器移除失败，保留项目及管理命令。"; return 1; }
+    remove_managed_container "$selected_id" || { red "容器移除未能确认，已保留项目目录、管理命令和管理器配置。"; return 1; }
     paths_unchanged "$files_before" "$MANAGER_BIN" "$MANAGER_CONFIG" || return 1
     if [[ "$delete_confirm" =~ ^[Yy]([Ee][Ss])?$ ]]; then
         current_project="$(uninstall_project_id)" || return 1
@@ -4014,7 +4012,7 @@ _full_uninstall() {
             /root/xboard-node|/opt/xboard-node|/home/*/xboard-node)
                 if [[ "$PROJECT_DIR" =~ ^(/root|/opt|/home/[^/]+)/xboard-node$ && -d "$PROJECT_DIR" && ! -L "$PROJECT_DIR" ]]; then
                     rm -rf --one-file-system -- "$PROJECT_DIR" || return 1
-                    green "项目目录已删除。"
+                    green "  项目目录已删除，目录内的配置、证书和备份已一并移除。"
                 else
                     yellow "项目目录不存在或是符号链接，未执行目录删除。"
                 fi
@@ -4022,15 +4020,15 @@ _full_uninstall() {
             *) red "项目目录不在允许自动删除的路径范围内，已保留：$PROJECT_DIR" ;;
         esac
     else
-        yellow "未输入 Y，项目目录保留：$PROJECT_DIR"
+        yellow "  已保留项目目录及其中的配置、证书和备份。"$'\n'"  项目目录  $PROJECT_DIR"
     fi
     paths_unchanged "$files_before" "$MANAGER_BIN" "$MANAGER_CONFIG" && check_uninstall_files || return 1
     rm -f -- "$MANAGER_BIN" "$MANAGER_CONFIG" || return 1
-    green "全局管理命令已卸载。"
-    echo "Docker 容器已移除。"
+    green "  已卸载 xbnode 管理命令并移除管理器配置。"
+    echo "  节点容器已移除。"
     echo
-    yellow "注意：Docker 镜像没有自动删除。"
-    echo "如需释放镜像空间，可自行执行：docker image rm $IMAGE"
+    yellow "  Docker 镜像已保留。"
+    echo "  如需清理镜像，请先确认没有其他容器依赖它，再执行"$'\n'"    docker image rm $IMAGE"
 }
 
 uninstall_menu() {
@@ -4038,8 +4036,8 @@ uninstall_menu() {
     while true; do
         echo
         ui_heading "卸载 Xboard-Node" 31
-        ui_note 36 "保留" "选 1 保留项目目录、配置、证书和备份。"
-        ui_note 33 "注意" "选 2 将另行确认是否删除项目目录。"
+        ui_note 36 "保留" "选 1 保留管理命令、项目目录、配置、证书和备份。"
+        ui_note 33 "注意" "选 2 将移除管理命令和管理器配置。" "项目目录单独确认，删除目录也会删除其中的备份。"
         echo
         ui_item 1 "仅停止并移除节点容器"
         ui_item 2 "卸载管理命令并移除节点容器" "1;31"
@@ -4047,13 +4045,13 @@ uninstall_menu() {
         echo
         read -r -p "  请选择 [0-2]： " choice || return 1
         case "$choice" in
-            1) remove_container_only || red "运行实例移除失败。"; pause ;;
+            1) remove_container_only || red "节点容器移除未完成。"; pause ;;
             2) if full_uninstall; then return 2; else
                     local un_rc=$?
-                    if ((un_rc!=2)); then red "卸载未完成。"; pause; fi
+                    if ((un_rc!=2)); then red "卸载未完成，请核对容器、项目目录和管理命令的状态。"; pause; fi
                fi ;;
             0) return 0 ;;
-            *) red "无效选择。"; pause ;;
+            *) red "无效选项，请输入 0–2。"; pause ;;
         esac
     done
 }
@@ -4143,12 +4141,12 @@ menu_service_action() {
     local label="$1" detail reason rc
     echo
     if detail="$("$2" 2>&1)"; then
-        green "  ${label}成功！"
+        green "  节点已${label}。"
     else
         rc=$?
         reason="$(node_failure_reason "$label" "$detail" "$rc")"
-        red "  ${label}失败！"
-        { printf '\n'; ui_text 33 "  失败原因："; printf '%s\n' "$reason"; } >&2
+        red "  节点${label}失败。"
+        { printf '\n'; ui_text 33 "  失败原因  "; printf '%s\n' "$reason"; } >&2
     fi
     pause
 }
@@ -4175,11 +4173,11 @@ show_menu() {
     else ui_field "配置状态" "异常，请检查 config.yml" 31 >&2; fi
     local overview
     if overview="$(timeout --kill-after=1s 3s docker container inspect -f '{{.State.Status}}|{{index .Config.Labels "com.docker.compose.project.working_dir"}}|{{index .Config.Labels "com.docker.compose.service"}}' "$CONTAINER" 2>/dev/null)"; then
-        if [[ "$overview" != *"|$PROJECT_DIR|$SERVICE" ]]; then ui_field "服务状态" "同名容器归属不符" 33
+        if [[ "$overview" != *"|$PROJECT_DIR|$SERVICE" ]]; then ui_field "服务状态" "同名容器不属于此项目" 31
         elif [[ "$overview" == running\|* ]]; then ui_field "服务状态" "运行中" 32
         else ui_field "服务状态" "${overview%%|*}" 33; fi
     elif overview="$(timeout --kill-after=1s 3s docker ps -a --format '{{.Names}}' 2>/dev/null)" && [[ $'\n'"$overview"$'\n' != *$'\n'"$CONTAINER"$'\n'* ]]; then
-        ui_field "服务状态" "未运行" 33
+        ui_field "服务状态" "未找到容器" 33
     else
         ui_field "服务状态" "无法查询 Docker" 33
     fi
@@ -4194,22 +4192,22 @@ main_menu() {
         read -e -r -p "  请输入操作编号 [0-11]： " choice || exit 0
         case "$choice" in
             1)
-                install_flow menu || red "初始化未能完成，请根据上方步骤提示处理后重试。"
+                install_flow menu || red "初始化未完成，请先解决上方提示的问题，再重试。"
                 pause ;;
             2) menu_service_action 启动 start_node ;;
             3) menu_service_action 停止 stop_node ;;
             4) menu_service_action 重启 restart_node ;;
-            5) status_node || red "状态查询失败。"; pause ;;
-            6) logs_node || red "日志查看失败。"; pause ;;
-            7) show_config || red "查看配置失败。"; pause ;;
-            8) edit_config || red "编辑或校验配置失败。"; pause ;;
+            5) status_node || red "未能查询节点容器状态，请检查 Docker 服务和容器归属。"; pause ;;
+            6) logs_node || red "无法查看节点日志，请检查 Docker 和节点容器状态。"; pause ;;
+            7) show_config || red "无法查看配置，请检查 config/config.yml 及其读取权限。"; pause ;;
+            8) edit_config || red "配置编辑或校验未完成，请检查编辑器、配置格式和证书引用。"; pause ;;
             # DNS 管理菜单内部已对实际操作和错误输入 pause；返回主菜单时不再重复暂停。
-            9) manage_custom_dns || { red "自定义 DNS 操作失败。"; pause; } ;;
-            10) advanced_menu || red "高级功能菜单未能正常返回，请检查上方错误信息。" ;;
+            9) manage_custom_dns || { red "无法打开 DNS 管理菜单，请检查节点配置和 Docker 服务。"; pause; } ;;
+            10) advanced_menu || red "高级功能菜单已中断，请检查终端输入。" ;;
             11)
                 if uninstall_menu; then :; else
                     local un_rc=$?
-                    if ((un_rc==2)); then exit 0; else red "卸载未完成，请检查上方提示及恢复结果。"; fi
+                    if ((un_rc==2)); then exit 0; else red "卸载菜单已中断，请核对容器、项目目录和管理命令的状态。"; fi
                 fi ;;
             0) exit 0 ;;
             *) red "无效选项，请输入 0–11。"; pause ;;
