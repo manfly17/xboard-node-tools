@@ -3582,11 +3582,13 @@ status_node() {
     id="$(managed_container_id)" || return 1
     if [[ -z "$id" ]]; then yellow "未找到当前项目管理的节点容器。"; return 1; fi
     echo
+    ui_heading "节点容器状态"
     timeout --kill-after=3s 15s docker ps -a --filter "id=$id"
 }
 
 logs_node() {
     require_docker || return 1
+    ui_heading "实时日志"
     local id rc=0 interrupted=0
     id="$(managed_container_id)" || return 1
     [[ -n "$id" ]] || { red "未找到当前项目管理的节点容器。"; return 1; }
@@ -3811,7 +3813,8 @@ print("\n".join(args))' "${EDITOR:-nano}")" || return 1
     chmod 600 "$draft" && paths_unchanged "$original_stamp" "$PROJECT_DIR/config/config.yml" &&
         mv -fT -- "$draft" "$PROJECT_DIR/config/config.yml" || return 1
     green "配置文件格式检查通过。"
-    yellow "已保存配置，后端可能已自动重载。尚未验证运行，必要时通过菜单 4 重建容器。本次不保留自动备份。"
+    yellow "已保存配置，后端可能已自动重载。"
+    yellow "尚未验证运行，必要时通过菜单 4 重建容器。本次不保留自动备份。"
 )
 
 show_config() {
@@ -4191,7 +4194,7 @@ main_menu() {
         read -e -r -p "  请输入操作编号 [0-11]： " choice || exit 0
         case "$choice" in
             1)
-                install_flow menu || red "初始化未完成。"
+                install_flow menu || red "初始化未能完成，请根据上方步骤提示处理后重试。"
                 pause ;;
             2) menu_service_action 启动 start_node ;;
             3) menu_service_action 停止 stop_node ;;
@@ -4202,11 +4205,11 @@ main_menu() {
             8) edit_config || red "编辑或校验配置失败。"; pause ;;
             # DNS 管理菜单内部已对实际操作和错误输入 pause；返回主菜单时不再重复暂停。
             9) manage_custom_dns || { red "自定义 DNS 操作失败。"; pause; } ;;
-            10) advanced_menu || red "操作失败" ;;
+            10) advanced_menu || red "高级功能菜单未能正常返回，请检查上方错误信息。" ;;
             11)
                 if uninstall_menu; then :; else
                     local un_rc=$?
-                    if ((un_rc==2)); then exit 0; else red "卸载未完成"; fi
+                    if ((un_rc==2)); then exit 0; else red "卸载未完成，请检查上方提示及恢复结果。"; fi
                 fi ;;
             0) exit 0 ;;
             *) red "无效选项，请输入 0–11。"; pause ;;
