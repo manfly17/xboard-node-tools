@@ -484,12 +484,9 @@ def node_field(node, key, default=None):
 
 
 def ask_secret(prompt):
-    import getpass, warnings
     try:
-        with warnings.catch_warnings():
-            warnings.simplefilter("error",getpass.GetPassWarning)
-            return getpass.getpass(prompt).strip()
-    except (getpass.GetPassWarning,EOFError,OSError):
+        return ask(prompt, "")
+    except (RuntimeError, EOFError, OSError):
         raise SystemExit("无法安全读取凭据，已取消配置。") from None
 
 
@@ -1620,21 +1617,21 @@ def configure_one(node, data, info, cfg, previous_domain=""):
         provider_choice = ask('\n  请选择 DNS 服务商 [1]： ', '1')
         if provider_choice == '1':
             provider = 'cloudflare'
-            dns_env = {'CLOUDFLARE_DNS_API_TOKEN': ask_secret('  Cloudflare API Token（输入时不显示）： ')}
+            dns_env = {'CLOUDFLARE_DNS_API_TOKEN': ask_secret('  Cloudflare API Token：')}
         elif provider_choice == '2':
             provider = 'alidns'
             dns_env = {
-                'ALICLOUD_ACCESS_KEY_ID': ask_secret('  AliDNS AccessKey ID（输入时不显示）： '),
-                'ALICLOUD_ACCESS_KEY_SECRET': ask_secret('  AliDNS AccessKey Secret（输入时不显示）： ')
+                'ALICLOUD_ACCESS_KEY_ID': ask_secret('  AliDNS AccessKey ID：'),
+                'ALICLOUD_ACCESS_KEY_SECRET': ask_secret('  AliDNS AccessKey Secret：')
             }
         elif provider_choice == '3':
             provider = ask('  DNS 服务商名称（Provider）： ', '').strip().lower()
             if not provider or not re.fullmatch(r'[A-Za-z0-9_-]+', provider):
                 raise RuntimeError('DNS Provider 名称无效')
             dns_env = {}
-            print('  每行输入 KEY=VALUE，输入时不显示，空行结束。')
+            print('  每行输入 KEY=VALUE，空行结束。')
             while True:
-                line = ask_secret('  DNS 环境变量： ')
+                line = ask_secret('  DNS 环境变量：')
                 if not line:
                     break
                 if '=' not in line:
