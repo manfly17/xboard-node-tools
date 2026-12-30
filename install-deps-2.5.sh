@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# install-deps.sh  v2.5
+# install-deps-2.5.sh  v2.5
 # 检查或补装 ca-certificates、curl、git、python3、Docker Engine 和 Compose ≥ 2。
 # Buildx 为推荐项。运行 bash <脚本文件名> --help 查看用法。
 #
@@ -10,6 +10,7 @@
 # 全新安装 Docker 需要 systemd。CentOS 采用 YUM 3 或 DNF 4 原生事务。
 #
 # 只补装缺失项，允许同一发行版内经强依赖关系验证的必要升级。
+# APT 与 DNF 对可选的依赖分支只采信唯一且必要的选择。
 # 拒绝删除、降级、重装、改动锁定包或升级受保护的核心组件和容器运行时。
 # 不做全系统升级，不替换现有 Docker，不修复历史异常。
 # 普通备用源仅在本次运行中临时使用。Debian 11 Security 迁移例外：仅修复对应源条目，原内容暂存于内存，失败时尝试恢复；不创建备份文件。
@@ -44,7 +45,7 @@ export DOCKER_HOST=unix:///var/run/docker.sock
 umask 022
 
 readonly SCRIPT_VERSION="2.5"
-readonly SCRIPT_NAME="install-deps.sh"
+readonly SCRIPT_NAME="install-deps-2.5.sh"
 LOCK_FILE=""
 
 readonly DOCKER_APT_FPR="9DC858229FC7DD38854AE2D88D81803C0EBFCD88"
@@ -94,6 +95,7 @@ APT_UPDATED=0
 APT_DEBIAN11_ARCHIVE_PENDING=0
 APT_DEBIAN11_ARCHIVE_TARGETS=""
 APT_DOCKER_READY=0
+APT_DOCKER_LIST=""
 APT_DOCKER_SOURCE_WARNING=""
 APT_TEMP_DIR=""
 APT_GUARD_DIR=""
@@ -144,6 +146,9 @@ APT_BASE_OPTIONS=(
     -o "APT::Get::AllowUnauthenticated=false"
     -o "APT::Ignore-Hold=false"
     -o "APT::Get::AutomaticRemove=false"
+    # APT 3 默认可能连带升级同一源码包生成的其他二进制包。
+    # 模拟与执行保持一致，只让求解器为满足依赖选取必要的升级。
+    -o "APT::Get::Upgrade-By-Source-Package=false"
     -o "APT::Install-Suggests=false"
     -o "APT::Get::allow-downgrades=false"
     -o "APT::Get::allow-change-held-packages=false"
@@ -346,11 +351,19 @@ log_message() {
         "$*" >> "$LOG_FILE"
 }
 
+# 保留原始输出供包管理器诊断逻辑使用，只在向终端显示时过滤凭据。
+redact_log() {
+    sed -E 's#([a-z][a-z0-9+.-]*://)[^/[:space:]]+@#\1***@#gI
+            s#(https?://[^?[:space:]]*)\?[^[:space:]]+#\1?[hidden]#gI
+            s#((proxy-)?authorization:[[:space:]]*).*#\1[hidden]#I
+            s#((password|passwd|token|api[_-]?key|secret)[[:space:]]*[:=][[:space:]]*)[^[:space:]]+#\1[hidden]#gI'
+}
+
 show_error_log() {
     local file="$1"
     [[ -s "$file" ]] || return 0
     printf '\n' >&2
-    tail -n 25 "$file" |
+    tail -n 25 "$file" | redact_log |
         sed 's/^/          /' >&2
     printf '\n' >&2
 }
@@ -367,7 +380,7 @@ run_logged() {
     cat "$output" >> "$LOG_FILE" ||
         die "无法写入详细运行日志。"
     if (( VERBOSE )); then
-        cat "$output"
+        redact_log < "$output"
     elif (( rc != 0 )); then
         show_error_log "$output"
     fi
@@ -451,7 +464,7 @@ cleanup() {
                     printf '\n'
                     ui_title "详细执行日志"
                     if [[ -s "$LOG_FILE" ]]; then
-                        sed 's/^/  /' "$LOG_FILE"
+                        redact_log < "$LOG_FILE" | sed 's/^/  /'
                     else
                         ui_line 33 信息 "详细日志为空。"
                     fi
@@ -474,16 +487,10 @@ cleanup() {
         if [[ -n "$tmp" && -d "$tmp" && ! -L "$tmp" ]]; then
             rm -rf --one-file-system -- "$tmp" || {
                 printf '错误：临时目录清理失败（%s）\n' "$tmp" >&2
-                rc=1
+                if (( rc < 128 )); then rc=1; fi
             }
         fi
     done
-    if [[ -n "$LOG_FILE" && -f "$LOG_FILE" ]]; then
-        rm -f -- "$LOG_FILE" || {
-            printf '错误：临时日志删除失败（%s）\n' "$LOG_FILE" >&2
-            rc=1
-        }
-    fi
     exit "$rc"
 }
 
@@ -571,9 +578,10 @@ init_environment() {
         done
         acquire_lock
     fi
-    WORK_DIR="$(mktemp -d /var/tmp/install-deps.XXXXXXXX)" ||
-        die "无法创建临时工作目录。"
-    LOG_FILE="$(mktemp /var/tmp/install-deps.XXXXXXXX.log)" ||
+    WORK_DIR="$(mktemp -d /var/tmp/install-deps.XXXXXXXX 2>/dev/null)" ||
+        WORK_DIR="$(mktemp -d /tmp/install-deps.XXXXXXXX)" ||
+        die "无法在 /var/tmp 或 /tmp 创建临时工作目录，请检查权限和剩余空间。"
+    LOG_FILE="$(mktemp "$WORK_DIR/run.XXXXXXXX.log")" ||
         die "无法创建运行日志。"
     chmod 0700 "$WORK_DIR"
     chmod 0600 "$LOG_FILE"
@@ -740,12 +748,17 @@ deb_pkg_installed() {
     local status rc
     if status="$(
         dpkg-query -W \
-            -f='${Status}\n' \
+            -f='${Status} ${Architecture}\n' \
             "$package" 2>/dev/null
     )"; then
         [[ -n "$status" ]] ||
             die "无法确认 $package 的安装状态。"
-        grep -Eq '^(hold|install) ok installed$' <<< "$status"
+        # 检查基础依赖时只接受本机架构或 all。排查已有运行时冲突时保留所有架构。
+        awk -v native="${2:-}" '
+            ($1=="hold" || $1=="install") && $2=="ok" && $3=="installed" &&
+            (native=="" || $4==native || $4=="all") {found=1}
+            END {exit !found}
+        ' <<< "$status"
     else
         rc=$?
         (( rc == 1 )) ||
@@ -758,11 +771,16 @@ rpm_pkg_installed() {
     local package="$1"
     local result rc
     if result="$(
-        rpm -q --qf '%{NAME}\n' "$package" 2>&1
+        rpm -q --qf '%{NAME} %{ARCH}\n' "$package" 2>&1
     )"; then
-        grep -Fxq -- "$package" <<< "$result" ||
-            die "RPM 返回的 $package 状态异常。"
-        return 0
+        local name arch found=0
+        while read -r name arch; do
+            [[ "$name" == "$package" && -n "$arch" ]] || continue
+            found=1
+            if [[ -z "${2:-}" || "$arch" == "$2" || "$arch" == noarch ]]; then return 0; fi
+        done <<< "$result"
+        (( found )) || die "RPM 返回的 $package 状态异常。"
+        return 1
     else
         rc=$?
         if (( rc == 1 )) &&
@@ -776,16 +794,16 @@ rpm_pkg_installed() {
 
 pkg_installed() {
     if [[ "$OS_FAMILY" == "deb" ]]; then
-        deb_pkg_installed "$1"
+        deb_pkg_installed "$@"
     else
-        rpm_pkg_installed "$1"
+        rpm_pkg_installed "$@"
     fi
 }
 
 base_pkg_installed() {
     local package="$1"
     local path owner
-    if pkg_installed "$package"; then
+    if pkg_installed "$package" "$ARCH"; then
         return 0
     fi
     if [[ "$OS_FAMILY" != "rpm" ]]; then
@@ -793,27 +811,27 @@ base_pkg_installed() {
     fi
     case "$package" in
         curl)
-            if pkg_installed curl-minimal &&
+            if pkg_installed curl-minimal "$ARCH" &&
                 command_exists curl; then
                 return 0
             fi
             ;;
         git)
-            if pkg_installed git-core &&
+            if pkg_installed git-core "$ARCH" &&
                 command_exists git; then
                 return 0
             fi
             ;;
         python3)
-            if [[ "$OS_MAJOR" == 8 ]] && pkg_installed python36 && command_exists python3; then
+            if [[ "$OS_MAJOR" == 8 ]] && pkg_installed python36 "$ARCH" && command_exists python3; then
                 return 0
             fi
             if command_exists python3; then
                 path="$(command -v python3)"
                 if owner="$(
-                    rpm -qf --qf '%{NAME}' "$path" 2>/dev/null
+                    rpm -qf --qf '%{NAME} %{ARCH}\n' "$path" 2>/dev/null
                 )"; then
-                    if [[ "$owner" =~ ^python3([.0-9-].*)?$ ]]; then
+                    if grep -Eq "^python3([.0-9-][^ ]*)? ($ARCH|noarch)$" <<< "$owner"; then
                         return 0
                     fi
                 fi
@@ -854,6 +872,7 @@ base_command_valid() {
 
 apt_get() {
     DEBIAN_FRONTEND=noninteractive \
+    NEEDRESTART_MODE=l \
     APT_LISTCHANGES_FRONTEND=none \
         apt-get "${APT_OPTIONS[@]}" "$@"
 }
@@ -862,6 +881,7 @@ apt_cache() {
     apt-cache "${APT_OPTIONS[@]}" "$@"
 }
 
+# 老版 mawk 不识别 POSIX 空白字符类，AWK 解析行内字段时显式列出空格、制表符和回车。
 check_dpkg_state() {
     local output
     if ! output="$(dpkg --audit 2>&1)"; then
@@ -871,13 +891,13 @@ check_dpkg_state() {
     if [[ -n "$output" ]]; then
         printf '%s\n' "$output" >> "$LOG_FILE"
         if awk '
-            /^[[:space:]]*$/ { next }
+            /^[ \t\r]*$/ { next }
             /^dpkg: warning: parsing file .*status[^/]*([, ]|$)/ {
                 warning=1
                 in_warning=1
                 next
             }
-            in_warning && /^[[:space:]]+/ {
+            in_warning && /^[ \t\r]+/ {
                 next
             }
             {
@@ -896,17 +916,22 @@ check_dpkg_state() {
         fi
     fi
     # 仅核查已安装包。无效或过期的第三方源不应阻止本地检查。
+    # APT 1.0 会将连续的空配置值误读为操作名。指定私有缓存文件，避免写系统缓存。
     local opts=(-o "Dir::Etc::sourcelist=$WORK_DIR/empty.list"
-        -o Dir::Etc::sourceparts=- -o Dir::Cache::pkgcache= -o Dir::Cache::srcpkgcache=)
+        -o Dir::Etc::sourceparts=- -o "Dir::Cache::pkgcache=$WORK_DIR/check-pkg.bin"
+        -o "Dir::Cache::srcpkgcache=$WORK_DIR/check-src.bin")
     : > "$WORK_DIR/empty.list" || return 1
     if (( CHECK_ONLY )); then opts+=(-o Debug::NoLocking=true); fi
     run_logged "APT 依赖关系检查" apt_get "${opts[@]}" check </dev/null
 }
 
 check_rpm_database() {
-    if ! rpm -qa --qf '%{NAME}\n' \
-        > "$WORK_DIR/rpm-packages" \
-        2>> "$LOG_FILE"; then
+    local errors="$WORK_DIR/rpm-query.err" rc=0
+    rpm -qa --qf '%{NAME}\n' > "$WORK_DIR/rpm-packages" 2> "$errors" || rc=$?
+    cat "$errors" >> "$LOG_FILE" || return 1
+    # 某些 RPM 会跳过损坏的头部，仍输出其余包并正常返回。普通 warning 不拦截。
+    if (( rc != 0 )) || grep -Eiq '^[[:space:]]*(rpm:[[:space:]]*)?error:' "$errors"; then
+        show_error_log "$errors"
         return 1
     fi
     [[ -s "$WORK_DIR/rpm-packages" ]]
@@ -923,28 +948,30 @@ rpm_audit_snapshot() (
         rm -f -- "$raw"
         return 1
     }
-    local cache_opt=("--setopt=cachedir=$WORK_DIR/rpm-audit-cache")
+    local cache_opt=("--setopt=cachedir=$WORK_DIR/rpm-audit-cache" --setopt=exit_on_lock=1)
     if [[ "$PKG_MANAGER" == "YUM" ]]; then
         yum \
             -q \
+            --setopt="logfile=$WORK_DIR/yum.log" \
             "${cache_opt[@]}" --noplugins \
             --disablerepo='*' \
             check > "$raw" 2>&1 || rc=$?
     else
         dnf \
             -q \
+            --setopt="logdir=$WORK_DIR" \
             "${cache_opt[@]}" --noplugins \
             --disablerepo='*' \
             check > "$raw" 2>&1 || rc=$?
     fi
     cat "$raw" >> "$LOG_FILE" || return 1
     if (( VERBOSE )); then
-        cat "$raw"
+        redact_log < "$raw"
     fi
     # 保留诊断记录，不针对特定 VPS 或内核过滤异常。
     # 正常汇总、表头及空行不参与安装前后的对比。
     awk '
-        /^[[:space:]]*$/ {
+        /^[ \t\r]*$/ {
             next
         }
         /^\*\* Found [0-9]+ pre-existing rpmdb problem/ {
@@ -966,8 +993,8 @@ rpm_audit_snapshot() (
             next
         }
         {
-            sub(/^[[:space:]]+/, "")
-            sub(/[[:space:]]+$/, "")
+            sub(/^[ \t\r]+/, "")
+            sub(/[ \t\r]+$/, "")
             print
         }
     ' "$raw" > "$normalized" || return 1
@@ -1036,6 +1063,7 @@ write_apt_archive() {
     suite="$OS_CODENAME"
     [[ -n "$suite" ]] || die "缺少可靠的发行代号，无法选择归档源。"
     keyring="/usr/share/keyrings/${OS_ID}-archive-keyring.gpg"
+    if [[ ! -s "$keyring" && -s "${keyring%.gpg}.pgp" ]]; then keyring="${keyring%.gpg}.pgp"; fi
     [[ -s "$keyring" ]] || die "缺少 $OS_ID 的官方归档密钥环。"
     opts="arch=$ARCH signed-by=$keyring check-valid-until=no"
     if [[ "$OS_ID" == debian ]]; then
@@ -1060,14 +1088,27 @@ check_apt_sources() {
     for file in "$APT_TEMP_DIR/sources.list" "$APT_TEMP_DIR/sources.list.d/"*.list \
         "$APT_TEMP_DIR/sources.list.d/"*.sources; do
         [[ -f "$file" ]] || continue
-        if ! awk '
+        if ! awk -v format="${file##*.}" '
+            function flush() {
+                if (unsafe && !disabled) bad=1
+                unsafe=disabled=0
+                field=""
+            }
+            format=="sources" && /^[ \t\r]*$/ {flush(); next}
             {
                 sub(/#.*/, "")
                 line=tolower($0)
-                if (line ~ /(^|[[:space:]\[])(trusted|allow-insecure|allow-weak|allow-downgrade-to-insecure)[[:space:]]*[:=][[:space:]]*(1|yes|true|on)([[:space:]\]]|$)/)
-                    bad=1
+                if (format=="sources") {
+                    if (line ~ /^[^ \t\r]/) {
+                        field=line
+                        sub(/:.*/,":",field)
+                    } else if (line ~ /^[ \t\r]+/) line=field line
+                    if (line ~ /^enabled:[ \t\r]*(no|false|off|0)[ \t\r]*$/) disabled=1
+                } else if (line !~ /^[ \t\r]*deb(-src)?[ \t\r]+\[/) next
+                if (line ~ /(^|[ \t\r\[])(trusted|allow-insecure|allow-weak|allow-downgrade-to-insecure)[ \t\r]*[:=][ \t\r]*(1|yes|true|on|enable|with)([ \t\r\]]|$)/)
+                    unsafe=1
             }
-            END {exit (bad ? 1 : 0)}
+            END {flush(); exit (bad ? 1 : 0)}
         ' "$file"; then
             die "请检查 ${file##*/} 是否可读，或含有绕过签名验证的设置。"
         fi
@@ -1081,11 +1122,11 @@ prepare_apt() {
     for name in apt-cache id chown; do
         command_exists "$name" || die "缺少 APT 所需的命令 $name。"
     done
-    APT_VERSION="$(dpkg-query -W -f='${Version}' apt 2>>"$LOG_FILE")" ||
+    APT_VERSION="$(dpkg-query -W -f='${Version}' "apt:$ARCH" 2>>"$LOG_FILE")" ||
         die "无法读取 APT 版本。"
     dpkg --compare-versions "$APT_VERSION" ge 1.1 ||
         die "APT $APT_VERSION 缺少所需的仓库签名隔离功能，可使用 --check 检查现有依赖。"
-    APT_TEMP_DIR="$(mktemp -d /var/tmp/install-deps-apt.XXXXXXXX)" ||
+    APT_TEMP_DIR="$(mktemp -d "${WORK_DIR%/*}/install-deps-apt.XXXXXXXX")" ||
         die "无法创建 APT 临时目录。"
     mkdir -p "$APT_TEMP_DIR/lists/partial" "$APT_TEMP_DIR/archives/partial" \
         "$APT_TEMP_DIR/sources.list.d" "$APT_TEMP_DIR/keyrings"
@@ -1144,7 +1185,7 @@ apt_update() {
             -o APT::Update::Error-Mode=any \
             update > "$output" 2>&1 || rc=$?
         cat "$output" >> "$LOG_FILE"
-        if (( VERBOSE )); then cat "$output"; fi
+        if (( VERBOSE )); then redact_log < "$output"; fi
         # 子进程被信号终止时保留退出码，不能依据中断前的 404 继续换源。
         if (( rc >= 128 )); then exit "$rc"; fi
 
@@ -1173,10 +1214,10 @@ apt_update() {
         fi
 
         if (( !VERBOSE )); then show_error_log "$output"; fi
-        rm -f -- "$output"
-        if (( !ARCHIVE )); then
+        if (( !ARCHIVE )) && apt_404_urls "$output" >/dev/null; then
             warn "若当前发行版已迁入官方归档，可用 --archive 重试。"
         fi
+        apt_failure_hint "$output"
         die "软件包索引更新失败，请检查网络、软件源及签名。"
     done
 }
@@ -1195,7 +1236,7 @@ write_apt_plan() {
                 if (old=="-") exit 1
                 target=$4
             }
-            if (target !~ /^\(.+/ || split($2,p,":")>2 ||
+            if (target !~ /^\(.+/ || $0 !~ /\)([ \t\r]|$)/ || split($2,p,":")>2 ||
                 p[1] !~ /^[a-z0-9][a-z0-9+.-]*$/ || names[p[1]]++) exit 1
             arch=(p[2] ? p[2] : native)
             if (arch!=native && arch!="all") exit 1
@@ -1239,21 +1280,33 @@ check_apt_plan_sources() {
     apt_cache policy > "$dir/releases" 2>>"$LOG_FILE" || return 1
     apt_cache policy "$@" > "$dir/policy" 2>>"$LOG_FILE" || return 1
     cat "$dir/releases" "$dir/policy" >> "$LOG_FILE" || return 1
-    awk -v plan="$dir/plan" -v releases="$dir/releases" -v suite="$OS_CODENAME" \
+    candidate_origin_ok "$dir/plan" "$dir/releases" "$dir/policy" plan
+}
+
+# 预选发行版 Docker 包也按已验证索引的发行信息判断，兼容镜像站和 stable 等别名。
+candidate_origin_ok() {
+    awk -v plan="$1" -v releases="$2" -v suite="$OS_CODENAME" -v mode="$4" \
         -v os="$OS_ID" -v arch="$ARCH" '
         function key() {return $2 " " $3 " " $4}
-        function approved(   docker) {
+        function approved(   docker,url) {
             docker=(pkg ~ /^(docker-ce|docker-ce-cli|docker-ce-rootless-extras|docker-compose-plugin|docker-buildx-plugin|docker-model-plugin|docker-scan-plugin|containerd\.io)$/)
             if ($4!=arch && $4!="all") return 0
-            if (docker) return !upgrade[pkg] && $2=="https://download.docker.com/linux/" os && $3==suite "/stable"
+            if (docker) {
+                url=$2
+                sub(/\/$/, "", url)
+                return mode!="distro" && !upgrade[pkg] && url=="https://download.docker.com/linux/" os && $3==suite "/stable"
+            }
+            if (mode=="docker" || (mode=="distro" && $3 !~ /\/(main|universe)$/)) return 0
             return (key() in sources) && !badsource[key()] && (!upgrade[pkg] || !backport[key()])
         }
         BEGIN {
-            while ((getline < plan)>0) {
+            while ((rc=getline < plan)>0) {
                 target[$1]="v" $4
                 upgrade[$1]=($3!="-")
+                count++
             }
             close(plan)
+            if (rc<0 || !count) failed=1
         }
         FILENAME==releases {
             if ($1 ~ /^-?[0-9]+$/) idx=($5=="Packages" ? key() : "")
@@ -1275,7 +1328,7 @@ check_apt_plan_sources() {
             }
             next
         }
-        /^[^[:space:]]+:[[:space:]]*$/ {
+        /^[^ \t\r]+:[ \t\r]*$/ {
             pkg=$1
             sub(/:$/, "", pkg)
             sub(/:.*/, "", pkg)
@@ -1284,12 +1337,13 @@ check_apt_plan_sources() {
         }
         $1=="Candidate:" {candidate[pkg]="v" $2; next}
         {
-            sub(/^[[:space:]]*\*\*\*[[:space:]]+/, "")
+            sub(/^[ \t\r]*\*\*\*[ \t\r]+/, "")
             if (NF>=2 && $2 ~ /^-?[0-9]+$/) {
                 active=("v" $1==target[pkg])
                 next
             }
             if (!active || !NF) next
+            if (mode!="plan" && NF==2 && $1 ~ /^[0-9]+$/ && $2=="/var/lib/dpkg/status") next
             if ($1 !~ /^-?[0-9]+$/ || $5!="Packages" || !approved()) bad[pkg]=1
             else found[pkg]=1
         }
@@ -1301,15 +1355,41 @@ check_apt_plan_sources() {
                 }
             exit (failed ? 1 : 0)
         }
-    ' "$dir/releases" "$dir/policy"
+    ' "$2" "$3"
 }
 
-# 只沿 Depends / Pre-Depends 追溯。安装建议、可选分支、虚拟包
-# 或单纯有新版都不能证明需要升级。无法确定时拒绝自动升级。
-check_apt_requirements() {
-    local dir="$1" name arch old target parent dep relation bound rc progress
+# 每组强依赖只产生一条边。旧版本或已安装的另一分支能满足时，
+# 该组无法证明升级是必需的。多个目标同时满足时也不猜测 APT 的选择。
+apt_required_choice() {
+    local parent="$1" dep op bound before after rc choice=""
     shift
-    local -a specs=()
+    while (( $# )); do
+        dep="$1" op="$2" bound="$3" before="$4" after="$5"
+        shift 5
+        if [[ "$before" != - ]]; then
+            [[ "$op" != - ]] || return 0
+            rc=0
+            dpkg --compare-versions "$before" "$op" "$bound" || rc=$?
+            (( rc == 1 )) || return 0
+        fi
+        [[ "$after" != - ]] || continue
+        if [[ "$op" != - ]]; then
+            rc=0
+            dpkg --compare-versions "$after" "$op" "$bound" || rc=$?
+            (( rc != 1 )) || continue
+            (( rc == 0 )) || return 0
+        fi
+        [[ -z "$choice" || "$choice" == "$dep" ]] || return 0
+        choice="$dep"
+    done
+    if [[ -n "$choice" ]]; then printf '%s %s\n' "$parent" "$choice"; fi
+}
+
+# 只沿 Depends / Pre-Depends 追溯。虚拟依赖必须能唯一对应实际提供者。
+check_apt_requirements() {
+    local dir="$1" name arch old target parent dep progress
+    shift
+    local -a specs=() group=()
     local -A current=() planned=() reached=()
     for name in "$@"; do reached["${name%%=*}"]=1; done
     while read -r name arch old target; do
@@ -1319,7 +1399,62 @@ check_apt_requirements() {
     done < "$dir/plan"
     apt_cache show "${specs[@]}" > "$dir/metadata" 2>>"$LOG_FILE" ||
         die "无法读取安装计划中软件包的依赖信息。"
-    awk -v plan="$dir/plan" -v native="$ARCH" '
+    # 即使没有 A | B，也可能有已装包通过 Provides 满足依赖。仅在有升级时读取一次。
+    dpkg-query -W -f='${db:Status-Status}\t${Package}\t${Version}\t${Provides}\t${Architecture}\t${Multi-Arch}\n' \
+        > "$dir/installed" 2>>"$LOG_FILE" || die "无法核对已安装的依赖和虚拟包提供者。"
+    awk -v plan="$dir/plan" -v native="$ARCH" -v inventory="$dir/installed" '
+        # 分开记录实际包与 Provides 的版本，不能用提供者自身的版本替代虚拟版本。
+        function providers(pkg,ver,list,arch,ma,phase,    n,a,i,d,v,entry) {
+            entry=pkg " " arch " " (ma ? ma : "no") " " phase " "
+            offers[pkg,++total[pkg]]=entry ver
+            n=split(list,a,/,/)
+            for (i=1;i<=n;i++) {
+                gsub(/[ \t\r]/, "", a[i])
+                d=a[i]
+                sub(/[:(].*$/, "", d)
+                if (d=="") continue
+                v="-"
+                if (a[i] ~ /^[a-z0-9][a-z0-9+.-]*\(=[0-9A-Za-z.+:~-]+\)$/) v=substr(a[i],length(d)+3,length(a[i])-length(d)-3)
+                else if (a[i]!=d) {uncertain[d]=1; continue}
+                offers[d,++total[d]]=entry v
+            }
+        }
+        # 一行是一组，依次写出父包及各分支的包名、比较符、版本界限、现版、目标版。
+        function emit(parent,term,    a,n,i,t,d,op,v,row,relevant,qual,j,f,ver) {
+            n=split(term,a,/[|]/)
+            row=parent
+            for (i=1;i<=n;i++) {
+                t=a[i]
+                gsub(/^[ \t\r]+|[ \t\r]+$/, "", t)
+                # 兼容 pkg:any(>=2) 和 pkg:any (>= 2)，保留版本中的 epoch。
+                op=v="-"
+                if (match(t,/\([ \t\r]*(=|>=|>>|<=|<<)[ \t\r]*[0-9A-Za-z.+:~-]+[ \t\r]*\)$/)) {
+                    v=substr(t,RSTART+1,RLENGTH-2)
+                    t=substr(t,1,RSTART-1)
+                    gsub(/[ \t\r]/, "", v)
+                    op=substr(v,1,(substr(v,1,1)=="=" ? 1 : 2))
+                    v=substr(v,length(op)+1)
+                }
+                sub(/[ \t\r]+$/, "", t)
+                d=t
+                sub(/:(any|native)$/, "", d)
+                sub(":" native "$", "", d)
+                qual=substr(t,length(d)+1)
+                if (d !~ /^[a-z0-9][a-z0-9+.-]*$/ || uncertain[d]) return
+                for (j=1;j<=total[d];j++) {
+                    split(offers[d,j],f," ")
+                    if (qual==":any") {
+                        if (f[3]!="allowed") continue
+                    } else if (f[2]!=native && f[2]!="all" && (qual!="" || f[3]!="foreign")) continue
+                    if (f[5]=="-" && op!="-") continue
+                    ver=(f[5]=="-" ? "0" : f[5])
+                    row=row " " f[1] " " op " " v " "
+                    if (f[4]=="new") {row=row "- " ver; relevant=1}
+                    else row=row ver " -"
+                }
+            }
+            if (relevant) print row
+        }
         BEGIN {
             while ((getline < plan)>0) {
                 versions[$1]="v" $4
@@ -1327,56 +1462,60 @@ check_apt_requirements() {
                 old[$1]=$3
             }
             close(plan)
+            while ((rc=getline line < inventory)>0) {
+                split(line,f,"\t")
+                if (f[1]!="installed") continue
+                providers(f[2],f[3],f[4],f[5],f[6],"old")
+                if (f[2] in old && f[5]==arches[f[2]] && "v" f[3]=="v" old[f[2]]) confirmed[f[2]]=1
+            }
+            close(inventory)
+            if (rc<0) exit 1
+            for (p in old) if (old[p]!="-" && !confirmed[p]) exit 1
             RS=""
             FS="\n"
         }
         {
-            name=version=arch=deps=""
-            critical=0
+            # Deb822 字段可以折行，先合并续行再拆解依赖。
+            gsub(/\n[ \t]+/, " ")
+            name=version=arch=relations=provides=ma=""
+            critical=essential=0
             for (i=1;i<=NF;i++) {
                 line=$i
                 if (line ~ /^Package: /) name=substr(line,10)
                 if (line ~ /^Version: /) version=substr(line,10)
                 if (line ~ /^Architecture: /) arch=substr(line,15)
-                if (line=="Protected: yes" || (line=="Essential: yes" && name!="perl-base")) critical=1
-                if (sub(/^(Pre-)?Depends:[[:space:]]*/, "", line))
-                    deps=deps "," line
+                if (line=="Protected: yes") critical=1
+                if (line=="Essential: yes") essential=1
+                if (sub(/^Multi-Arch:[ \t\r]*/, "", line)) {ma=line; continue}
+                if (sub(/^Provides:[ \t\r]*/, "", line)) {provides=line; continue}
+                if (sub(/^(Pre-)?Depends:[ \t\r]*/, "", line))
+                    relations=relations "," line
             }
-            if (!(name in versions) || versions[name]!="v" version || arches[name]!=arch) exit 1
-            if (old[name]!="-" && critical) exit 1
+            if (!(name in versions) || versions[name]!="v" version || arches[name]!=arch) {
+                print "APT: " name " 的版本或架构与模拟计划不符。" > "/dev/stderr"
+                exit 1
+            }
+            if (old[name]!="-" && (critical || (essential && name!="perl-base"))) {
+                print "APT: " name " 的目标版本标记为系统保护包。" > "/dev/stderr"
+                exit 1
+            }
+            providers(name,version,provides,arch,ma,"new")
+            deps[name]=relations
             seen[name]=1
-            n=split(deps,terms,",")
-            for (i=1;i<=n;i++) {
-                t=terms[i]
-                gsub(/^[[:space:]]+|[[:space:]]+$/, "", t)
-                if (t ~ /\|/) continue
-                sub(/:(any|native)( |$)/, " ", t)
-                sub(":" native "( |$)", " ", t)
-                gsub(/[()]/, " ", t)
-                k=split(t,words," ")
-                dep=words[1]
-                if (!(dep in versions)) continue
-                if (k==1 && old[dep]=="-") print name,dep,"-","-"
-                if (k==3 && words[2] ~ /^(=|>=|>>|<=|<<)$/ && words[3] ~ /^[0-9A-Za-z.+:~-]+$/)
-                    print name,dep,words[2],words[3]
+        }
+        END {
+            for (p in versions) if (!seen[p]) exit 1
+            for (p in deps) {
+                n=split(deps[p],terms,",")
+                for (i=1;i<=n;i++) if (terms[i]!="") emit(p,terms[i])
             }
         }
-        END {for (p in versions) if (!seen[p]) exit 1}
     ' "$dir/metadata" > "$dir/edges" || die "依赖元数据不完整，或计划会升级受保护的系统包。"
 
     # 先验证版本约束，再从所有缺失的目标包出发查找可达的依赖。
-    : > "$dir/required"
-    while read -r parent dep relation bound; do
-        if [[ "$relation" != - ]]; then
-            dpkg --compare-versions "${planned[$dep]}" "$relation" "$bound" || continue
-            if [[ "${current[$dep]}" != - ]]; then
-                rc=0
-                dpkg --compare-versions "${current[$dep]}" "$relation" "$bound" || rc=$?
-                (( rc == 1 )) || continue
-            fi
-        fi
-        printf '%s %s\n' "$parent" "$dep" >> "$dir/required"
-    done < "$dir/edges"
+    while read -r -a group; do
+        apt_required_choice "${group[@]}"
+    done < "$dir/edges" > "$dir/required"
     progress=1
     while (( progress )); do
         progress=0
@@ -1390,7 +1529,7 @@ check_apt_requirements() {
     done
     for name in "${!current[@]}"; do
         if [[ "${current[$name]}" != - && -z "${reached[$name]:-}" ]]; then
-            die "无法证明升级 $name 是本次补装的必要依赖，已取消安装。"
+            die "补装 $* 时无法证明必须升级 $name（${current[$name]} → ${planned[$name]}）。请核对强依赖和替代包的版本要求，本次计划未执行。"
         fi
     done
 }
@@ -1411,10 +1550,13 @@ verify_apt_plan() {
         fi
         dpkg --compare-versions "$old" lt "$target" ||
             die "拒绝降级或重装 $name（$old → $target）。"
-        state="$(dpkg-query -W -f='${Status} ${Version} ${Architecture}|${Essential}|${Protected}\n' "$name" 2>>"$LOG_FILE")" ||
+        state="$(dpkg-query -W -f='${Status} ${Version} ${Architecture}|${Essential}|${Protected}\n' "$name:$arch" 2>>"$LOG_FILE")" ||
             die "无法核对已安装的 $name。"
+        if [[ "$state" == "hold "* ]]; then
+            die "$name:$arch 已锁定，取消升级（$old → $target）。"
+        fi
         [[ "$state" == "install ok installed $old $arch|"* && "$state" != *$'\n'* ]] ||
-            die "$name 已锁定，或安装状态与计划不符。"
+            die "$name:$arch 的安装状态与计划不符，预期已安装版本为 $old。"
         IFS='|' read -r essential protected <<< "${state#*|}"
         # Debian 将 perl-base 标为 Essential。仅保留同一上游版本的必要修订。
         if [[ "$protected" == yes || ( "$essential" == yes && "$name" != perl-base ) ||
@@ -1473,6 +1615,10 @@ NR==1 {
 }
 END {
     if (bad || !count || !actions || seen!=count) exit 1
+    # 通过事务核对后不再自动重试，即使后续日志中出现其他下载错误。
+    marker=plan ".started"
+    print "approved" > marker
+    if (close(marker)!=0) exit 1
 }
 GUARD
     [[ -s "$dir/guard.awk" ]] || return 1
@@ -1483,7 +1629,7 @@ GUARD
     )
 }
 
-# Debian 11 Security 已永久迁入官方归档。仅在自动识别到该迁移时，
+# 只在 Debian 11 Security 的发行元数据确实迁移并验证新索引后，
 # 将已验证的修复写回对应源文件；原内容仅在内存中暂存，失败时尝试回滚，不创建备份文件。
 persist_debian11_archive_sources() {
     local result count
@@ -1600,10 +1746,13 @@ staged=[]; applied=[]
 try:
     for path,old,new,st in updates:
         fd,tmp=tempfile.mkstemp(prefix=".install-deps-apt-",dir=os.path.dirname(path))
+        staged.append((path,tmp,old,st))
         with os.fdopen(fd,"wb") as f: f.write(new); f.flush(); os.fsync(f.fileno())
         os.chmod(tmp,stat.S_IMODE(st.st_mode)); os.chown(tmp,st.st_uid,st.st_gid)
-        staged.append((path,tmp,old,st))
     for path,tmp,old,st in staged:
+        current=os.lstat(path)
+        if not os.path.samestat(st,current) or st.st_ctime_ns!=current.st_ctime_ns:
+            raise RuntimeError("source file changed during update")
         os.replace(tmp,path); applied.append((path,old,st))
     for directory in {os.path.dirname(x[0]) for x in staged}:
         fd=os.open(directory,os.O_RDONLY)
@@ -1642,6 +1791,27 @@ PYAPTARCHIVE
     return 0
 }
 
+apt_failure_hint() {
+    local hint
+    hint="$(awk '
+        /NO_PUBKEY|BADSIG|EXPKEYSIG|not signed|signatures? (were|could not|couldn.t)|signature verification/ {sig=1}
+        /Certificate verification failed|certificate is NOT trusted|TLS|SSL certificate/ {tls=1}
+        /Temporary failure resolving|Could not resolve/ {dns=1}
+        /Could not get lock|Unable to acquire.*lock/ {lock=1}
+        /No space left on device/ {space=1}
+        /Connection timed out|Could not connect|Network is unreachable/ {network=1}
+        END {
+            if (sig) print "签名验证异常，请核对源、密钥和系统时间。"
+            else if (tls) print "TLS 或证书验证失败，请检查系统时间、CA 证书和代理。"
+            else if (dns) print "域名解析失败，请检查 DNS 和网络连接。"
+            else if (lock) print "软件包管理器锁被占用，请等待其他任务结束后重试。"
+            else if (space) print "空间不足，请检查磁盘和 inode 余量。"
+            else if (network) print "连接超时或网络不可达，请检查到软件源的连接。"
+        }
+    ' "$1")"
+    if [[ -n "$hint" ]]; then info "$hint" >&2; fi
+}
+
 # 只读取 APT 错误的 HTTP 状态字段。普通 URL、版本号或 IP 中的 404 不代表请求失败。
 # 返回值决定是否重试，输出仅包含允许切换的官方源。
 apt_404_urls() {
@@ -1654,29 +1824,30 @@ apt_404_urls() {
             if (os!="debian" && os!="ubuntu") return
             sub(/\/$/, "", url)
             sub(/\/.*/, "", suite)
-            if (url ~ /\/debian-security$/ && suite ~ /^[a-z][a-z0-9-]*$/ && item ~ /^(InRelease|Release)$/)
+            if (suite ~ /^[a-z][a-z0-9-]*$/ && item ~ /^(InRelease|Release)$/)
                 url=url "/dists/" suite "/" item
             if (!seen[url]++) print url
         }
         function is404(msg) {
-            return msg ~ /^[[:space:]]*(HTTP\/[0-9.]+[[:space:]]+)?404([[:space:]]|$)/
+            return msg ~ /^[ \t\r]*(HTTP\/[0-9.]+[ \t\r]+)?404([ \t\r]|$)/
         }
         {
             line=$0
-            sub(/^[[:space:]]+/, "", line)
+            sub(/^[ \t\r]+/, "", line)
+            if (line ~ /NO_PUBKEY|BADSIG|EXPKEYSIG|not signed|[Cc]ertificate verification failed|TLS handshake|Hash Sum mismatch|[Ii]nvalid signature/) unsafe=1
             if (pending!="" && is404(line)) record(pending, suite, item)
             pending=""
-            if (line ~ /^Err:[0-9]+[[:space:]]+https?:\/\//) {
+            if (line ~ /^Err:[0-9]+[ \t\r]+https?:\/\//) {
                 pending=$2
                 suite=$3
                 item=$4
-            } else if (sub(/^((E|W|Error|Warning):[[:space:]]*)?Failed to fetch[[:space:]]+/, "", line)) {
+            } else if (sub(/^((E|W|Error|Warning):[ \t\r]*)?Failed to fetch[ \t\r]+/, "", line)) {
                 url=line
-                sub(/[[:space:]].*/, "", url)
+                sub(/[ \t\r].*/, "", url)
                 if (url ~ /^https?:\/\// && is404(substr(line,length(url)+1))) record(url, "", "")
             }
         }
-        END {exit !found}
+        END {exit (!found || unsafe)}
     ' "$1"
 }
 
@@ -1701,12 +1872,17 @@ targets=json.loads(sys.argv[5])
 failed=[x.strip().rstrip("/") for x in raw_failed.splitlines() if x.strip()]
 changed=archive_changed=0
 
-def affected(uri):
+def affected(uri,suites):
     u=uri.rstrip("/")
-    return any(f==u or f.startswith(u+"/") for f in failed)
+    for f in failed:
+        if f==u: return True
+        if not f.startswith(u+"/"): continue
+        if not f.startswith(u+"/dists/") or any(f.startswith(u+"/dists/"+s+"/") for s in suites):
+            return True
+    return False
 
 def rewrite_uri(uri,suites,path):
-    if not affected(uri): return uri,False
+    if not affected(uri,suites): return uri,False
     clean=uri.rstrip("/")
     if os_id=="debian":
         if os_major=="11" and clean in ("http://deb.debian.org/debian-security","https://deb.debian.org/debian-security","http://security.debian.org/debian-security","https://security.debian.org/debian-security"):
@@ -1850,6 +2026,60 @@ PYAPT404
     return 0
 }
 
+# Bullseye Security 有时仍提供签名索引，但二进制包已迁往官方归档。
+# 仅为本次复核过的原版本补齐缓存，不更换索引、写回系统源或依赖 Python。
+cache_bullseye_archives() {
+    local dir="$1" failures="$2" package arch old target path hash file
+    local helper=/usr/lib/apt/apt-helper count=0
+    local -a specs=()
+    [[ -x "$helper" ]] || return 0
+    while read -r package arch old target; do
+        specs+=("$package=$target")
+    done < "$dir/plan"
+    apt_cache show "${specs[@]}" > "$dir/bullseye.meta" 2>>"$LOG_FILE" || return 0
+    # 从签名索引提取路径和 SHA256，404 输出仅用于交叉核对，不能指定下载地址。
+    awk -v plan="$dir/plan" -v failed="$failures" '
+        BEGIN {
+            while ((getline < plan)>0) allowed[$1,$2,$4]=1
+            close(plan)
+            while ((getline line < failed)>0) {
+                if (!sub(/^https?:\/\/(deb|security)\.debian\.org\/debian-security\//, "", line)) continue
+                gsub(/%2[bB]/, "+", line)
+                gsub(/%7[eE]/, "~", line)
+                missing[line]=1
+            }
+            close(failed)
+            RS=""; FS="\n"
+        }
+        {
+            p=a=v=f=h=""
+            for (i=1;i<=NF;i++) {
+                if ($i ~ /^Package: /) p=substr($i,10)
+                if ($i ~ /^Architecture: /) a=substr($i,15)
+                if ($i ~ /^Version: /) v=substr($i,10)
+                if ($i ~ /^Filename: /) f=substr($i,11)
+                if ($i ~ /^SHA256: /) h=substr($i,9)
+            }
+            if (!((p,a,v) in allowed) || !(f in missing) || length(h)!=64 || h !~ /^[a-fA-F0-9]+$/) next
+            if (f !~ /^pool\/updates\/main\/[a-z0-9]+\/[a-z0-9][a-z0-9+.-]*\/[a-z0-9][A-Za-z0-9_.+~-]*\.deb$/) next
+            gsub(/:/,"%3a",v)
+            print f,h,p "_" v "_" a ".deb"
+        }
+    ' "$dir/bullseye.meta" > "$dir/bullseye.files" || return 0
+    while read -r path hash file; do
+        [[ ! -e "$APT_TEMP_DIR/archives/$file" ]] || continue
+        if "$helper" "${APT_OPTIONS[@]}" download-file \
+            "https://archive.debian.org/debian-security/$path" \
+            "$APT_TEMP_DIR/archives/partial/$file" "SHA256:$hash" >>"$LOG_FILE" 2>&1 &&
+            mv -- "$APT_TEMP_DIR/archives/partial/$file" "$APT_TEMP_DIR/archives/$file"; then
+            count=$((count+1))
+        else
+            warn "归档下载或校验失败（$file），交由 APT 按原计划重试。"
+        fi
+    done < "$dir/bullseye.files"
+    if (( count )); then info "已从 Debian 官方归档核验并缓存 $count 个原版本软件包。"; fi
+}
+
 apt_install_safe() {
     local packages=("$@")
     local simulation count package output rc attempt
@@ -1863,20 +2093,23 @@ apt_install_safe() {
         apt_update
         info "正在核对安装计划…"
         # --no-upgrade 限定显式请求的包。传递依赖还要按模拟结果逐个核对。
-        if ! simulation="$(
+        rc=0
+        simulation="$(
             apt_get \
                 -s \
                 --no-upgrade \
                 --no-install-recommends \
                 --no-remove \
                 install "${packages[@]}" 2>&1
-        )"; then
+        )" || rc=$?
+        if (( rc >= 128 )); then exit "$rc"; fi
+        if (( rc )); then
             printf '%s\n' "$simulation" >> "$LOG_FILE"
-            printf '%s\n' "$simulation" | tail -n 20 >&2
+            printf '%s\n' "$simulation" | tail -n 20 | redact_log >&2
             die "APT 无法生成安全的安装计划。"
         fi
         printf '%s\n' "$simulation" >> "$LOG_FILE"
-        if (( VERBOSE )); then printf '%s\n' "$simulation"; fi
+        if (( VERBOSE )); then redact_log <<< "$simulation"; fi
         if grep -Eq '^(Remv|Purg) ' <<< "$simulation"; then
             grep -E '^(Remv|Purg) ' <<< "$simulation" >&2
             die "安装计划需要删除已有软件包，已取消安装。"
@@ -1888,8 +2121,13 @@ apt_install_safe() {
         write_apt_plan "$simulation" > "$APT_GUARD_DIR/plan" ||
             die "无法安全解析 APT 安装计划。"
         verify_apt_plan "$APT_GUARD_DIR" "${packages[@]}"
+        rm -f -- "$APT_GUARD_DIR/plan.started" || die "无法重置 APT 事务标记。"
         prepare_apt_guard "$APT_GUARD_DIR" ||
             die "无法生成 APT 事务保护规则。"
+        if [[ "$OS_ID:$OS_MAJOR:$attempt" == debian:11:2 ]]; then
+            apt_404_urls "$WORK_DIR/apt-install.last" > "$APT_GUARD_DIR/failed-urls" || :
+            cache_bullseye_archives "$APT_GUARD_DIR" "$APT_GUARD_DIR/failed-urls"
+        fi
         count=0
         upgrades=0
         while read -r package arch old target; do
@@ -1916,16 +2154,19 @@ apt_install_safe() {
             install -y "${packages[@]}" </dev/null > "$output" 2>&1 || rc=$?
         cat "$output" >> "$LOG_FILE" ||
             die "无法写入 APT 安装日志。"
-        if (( VERBOSE )); then cat "$output"; fi
+        if (( VERBOSE )); then redact_log < "$output"; fi
+        if (( rc >= 128 )); then exit "$rc"; fi
 
         if (( rc == 0 )); then
+            [[ -s "$APT_GUARD_DIR/plan.started" ]] ||
+                die "未确认 APT 安装前核对已执行，请复核软件包实际状态。"
             rm -f -- "$output"
             break
         fi
 
         # 仅对 APT 明确报告的归档文件 404 重试；不把签名、TLS、DNS、
         # 依赖冲突、dpkg 配置失败等错误降级为换源重试。
-        if (( rc < 128 )) &&
+        if [[ ! -e "$APT_GUARD_DIR/plan.started" ]] &&
             grep -Eiq 'Unable to fetch some archives|Failed to fetch' "$output" &&
             ! grep -Eiq '(^|[[:space:]])dpkg:|Preparing to unpack |Setting up |Unpacking ' "$output"; then
             IN_TRANSACTION=0
@@ -1959,12 +2200,15 @@ apt_install_safe() {
         fi
 
         if (( !VERBOSE )); then show_error_log "$output"; fi
-        rm -f -- "$output"
-        die "APT 安装失败，已完成的安装不会自动回滚。"
+        apt_failure_hint "$output"
+        if (( !IN_TRANSACTION )); then
+            die "APT 下载失败（${packages[*]}），本次未进入安装事务。"
+        fi
+        die "APT 安装失败（${packages[*]}），已完成的安装不会自动回滚。"
     done
 
     while read -r package arch old target; do
-        state="$(dpkg-query -W -f='${Status} ${Version} ${Architecture}\n' "$package" 2>>"$LOG_FILE")" ||
+        state="$(dpkg-query -W -f='${Status} ${Version} ${Architecture}\n' "$package:$arch" 2>>"$LOG_FILE")" ||
             die "安装后无法查询 $package。"
         [[ "$state" == "install ok installed $target $arch" ]] ||
             die "安装后 $package 的状态、版本或架构与计划不符，已停止后续安装。"
@@ -2299,12 +2543,26 @@ def version_locks(base):
 
 def is_locked(name, locks):
     for pattern in locks:
-        # 支持 YUM 的 epoch:name 和 DNF 的 name-epoch:version 以及通配符。
-        if pattern.startswith(name + "-") or fnmatchcase(name, pattern):
+        # YUM 的前置 epoch 已在读表时去除。完整条目从右拆分，
+        # 不能把 git-core-doc 的锁按字符串前缀套用到 git 或 git-core。
+        if fnmatchcase(name, pattern):
+            return True
+        # name.arch 也可能带多个短横线；架构后缀本身不能证明前两段是版本号。
+        pattern = re.sub(r"\.(?:x86_64|aarch64|ppc64le|s390x|i686|noarch|\*)$", "", pattern)
+        if fnmatchcase(name, pattern):
             return True
         pieces = pattern.rsplit("-", 2)
-        if len(pieces) > 1 and fnmatchcase(name, pieces[0]):
-            return True
+        if len(pieces) == 3 and (
+                re.match(r"^(?:[0-9*?]|\[)", pieces[1])
+                or re.search(r"\.el[0-9]", pieces[2])):
+            if fnmatchcase(name, pieces[0]):
+                return True
+            continue
+        # 兼容 name-2.*、name-*。裸包名中的短横线属于包名。
+        if "-" in pattern:
+            stem, suffix = pattern.rsplit("-", 1)
+            if fnmatchcase(name, stem) and re.match(r"^(?:[0-9*?]|\[)", suffix):
+                return True
     return False
 
 
@@ -2347,6 +2605,38 @@ def action_fingerprint(groups):
     return tuple(fingerprint(group) for group in groups)
 
 
+def yum_provides(package, req):
+    # CentOS 7 的 git 等包会直接依赖 /usr/bin/perl，文件不一定列在 Provides。
+    if req[0].startswith("/") and hasattr(package, "provides_for"):
+        return package.provides_for(req)
+    return package.checkPrco("provides", req)
+
+
+def dnf_provider_groups(sack, req):
+    # 仅展开无嵌套的 and / or。每一项的版本、epoch 和能力匹配交给 libdnf。
+    # 条件依赖、嵌套和混合表达式仍不能单独作为必要升级的依据。
+    text = str(req)
+    if not text.startswith("("):
+        groups = [[req]]
+    else:
+        if not text.endswith(")"):
+            return
+        body = " ".join(text[1:-1].split())
+        op = " or " if " or " in body else " and "
+        parts = body.split(op)
+        if len(parts) < 2 or not all(re.match(
+                r"^[A-Za-z0-9_./+:~-]+(?:\([A-Za-z0-9_./+:~-]*\))*"
+                r"(?: (?:<=|>=|=|<|>) [A-Za-z0-9_+.:~^-]+)?$",
+                part) for part in parts):
+            return
+        groups = [parts] if op == " or " else [[part] for part in parts]
+    for group in groups:
+        keys = set()
+        for dep in group:
+            keys.update(package_key(p) for p in sack.query().filter(provides=dep))
+        yield keys
+
+
 def required_changes(base, packages, before):
     # 从用户要补装的包出发，跟踪 RPM 的强依赖（包括带版本的能力）。
     # 已有提供者能满足需求，或者本次有多个可选提供者时，不能据此放行升级。
@@ -2359,18 +2649,18 @@ def required_changes(base, packages, before):
             if MANAGER == "YUM":
                 if base.rpmdb.getProvides(*req):
                     continue
-                choices = [p for p in packages if p.checkPrco("provides", req)]
+                groups = [set(package_key(p) for p in packages if yum_provides(p, req))]
             else:
-                if str(req).startswith("("):
-                    continue
-                providers = set(package_key(p) for p in
-                                base.sack.query().filter(provides=req))
+                groups = dnf_provider_groups(base.sack, req)
+            for providers in groups:
                 if any(key in before for key in providers):
                     continue
                 choices = [incoming[key] for key in providers if key in incoming]
-            if len(choices) == 1 and choices[0].name not in reached:
-                reached.add(choices[0].name)
-                queue.append(choices[0])
+                if len(choices) == 1 and choices[0].name not in reached:
+                    reached.add(choices[0].name)
+                    queue.append(choices[0])
+                    if VERBOSE:
+                        print("  %s -> %s (%s)" % (parent.name, choices[0].name, req))
     return reached
 
 
@@ -2383,8 +2673,10 @@ def check_plan(base, actions, before):
     added, updates, retired = actions
     packages = added + updates
     old_names = collections.Counter()
+    old_arches = collections.Counter()
     for key, count in before.items():
         old_names[key[0]] += count
+        old_arches[(key[0], key[4])] += count
     if not added or not set(REQUESTED).issubset(set(p.name for p in added)):
         fail("Requested packages must all be new installations.")
     previous = dict((p.name, package_key(p)) for p in retired)
@@ -2414,7 +2706,8 @@ def check_plan(base, actions, before):
             fail("Cross-release package: " + str(package))
         if name in previous:
             old = previous[name]
-            if old_names[name] != 1 or before[old] != 1 or old[4] != arch:
+            # 非本机架构的同名记录原样保留，仍逐项核对安装前后的 RPM 数据库。
+            if old_arches[(name, arch)] != 1 or before[old] != 1 or old[4] != arch:
                 fail("Installed RPM or architecture mismatch: " + name)
             if any(fnmatchcase(name, pat) for pat in protected):
                 fail("Protected package: " + name)
@@ -2430,7 +2723,11 @@ def check_plan(base, actions, before):
     if updates:
         unproven = set(previous) - required_changes(base, packages, before)
         if unproven:
-            fail("No mandatory dependency for: " + ", ".join(sorted(unproven)))
+            details = ["%s (%s:%s-%s -> %s:%s-%s)" %
+                       ((p.name,) + previous[p.name][1:4] + package_key(p)[1:4])
+                       for p in updates if p.name in unproven]
+            fail("No mandatory dependency for: %s. Requested: %s" %
+                 (", ".join(sorted(details)), ", ".join(REQUESTED)))
     with open(PLAN_FILE, "w") as output:
         for package in packages:
             name = package.name
@@ -2568,10 +2865,8 @@ def yum_run():
         for package in packages:
             result, message = base.sigCheckPkg(package)
             if result == 1:
-                base.getKeyForPackage(
-                    package,
-                    callback=key_callback
-                )
+                # CentOS 7 的 YUM 3 用第二个位置参数接收 askcb。
+                base.getKeyForPackage(package, key_callback)
                 result, message = base.sigCheckPkg(package)
             if result != 0:
                 fail("RPM signature verification failed: %s / %s" %
@@ -2617,6 +2912,8 @@ def dnf_run():
         conf.install_weak_deps = False
         conf.obsoletes = False
         conf.best = True
+        # 计划复核后若已有其他事务占锁，立即停止，避免无限等待后执行过时的计划。
+        conf.exit_on_lock = True
         conf.retries = 3
         conf.timeout = 30
         base.read_all_repos()
@@ -2695,6 +2992,10 @@ def dnf_run():
                 package
             )
             if result == 1:
+                # DNF 的 assumeyes 会自动接受待导入的公钥。仅在缺少密钥时检查其来源。
+                repo = base.repos[package.reponame]
+                if any(not url.lower().startswith(("file://", "https://")) for url in repo.gpgkey):
+                    fail("Unsafe DNF GPG key URL in repository: " + repo.id)
                 base.package_import_key(
                     package,
                     key_callback
@@ -2784,12 +3085,12 @@ rpm_helper() {
 
 rpm_refresh_metadata_after_404() {
     if [[ "$PKG_MANAGER" == "YUM" ]]; then
-        yum -q --noplugins \
+        yum -q --noplugins --setopt=exit_on_lock=1 \
             --setopt="cachedir=$RPM_CACHE_DIR" \
             --setopt="reposdir=$RPM_REPO_DIR" \
             clean metadata >> "$LOG_FILE" 2>&1
     else
-        dnf -q --noplugins \
+        dnf -q --noplugins --setopt=exit_on_lock=1 \
             --setopt="cachedir=$RPM_CACHE_DIR" \
             --setopt="reposdir=$RPM_REPO_DIR" \
             clean metadata >> "$LOG_FILE" 2>&1
@@ -2821,7 +3122,7 @@ rpm_install_safe() {
             rpm_helper install "${packages[@]}" 3>&1 > "$output" 2>&1 || rc=$?
         fi
         cat "$output" >> "$LOG_FILE"
-        if (( VERBOSE )); then cat "$output"; fi
+        if (( VERBOSE )); then redact_log < "$output"; fi
         if (( rc == 0 )); then break; fi
         if (( rc >= 128 )); then exit "$rc"; fi
 
@@ -2839,6 +3140,17 @@ rpm_install_safe() {
         if (( !VERBOSE )); then show_error_log "$output"; fi
         if grep -Fq 'No suitable package candidate:' "$output"; then
             die "$OS_PRETTY / $ARCH 对应的软件源缺少所需软件包。"
+        elif grep -Fq 'Blocked by versionlock:' "$output"; then
+            die "安装计划涉及版本锁定的软件包，请核对上方包名和 versionlock 列表。"
+        elif grep -Fq 'Unsafe DNF GPG key URL' "$output"; then
+            die "DNF 仓库公钥来源不安全，请核实仓库配置并使用本地可信密钥或 HTTPS 地址。"
+        elif grep -Eiq 'already locked by [0-9]+|another copy is running as pid [0-9]+' "$output"; then
+            die "$PKG_MANAGER 正被其他进程占用，请等待其结束后重试。"
+        elif grep -Fq 'No mandatory dependency for:' "$output"; then
+            die "无法证明上方升级是补装 ${packages[*]} 所必需的，本次计划未执行。"
+        fi
+        if [[ -e "$WORK_DIR/rpm-plan.commit" ]]; then
+            die "$PKG_MANAGER 事务执行或复核失败，系统可能已有部分变更，请检查软件包状态。"
         fi
         die "$PKG_MANAGER 安装失败或事务未通过安全检查。"
     done
@@ -2927,8 +3239,11 @@ validate_gpg_key() {
     local gpg home details
     local -a args
     [[ -s "$file" && -f "$file" && ! -L "$file" ]] || return 1
-    grep -qx -- '-----BEGIN PGP PUBLIC KEY BLOCK-----' "$file" || return 1
-    grep -qx -- '-----END PGP PUBLIC KEY BLOCK-----' "$file" || return 1
+    # 已保存的 .gpg 可能是二进制密钥环，同样只接受唯一且指纹匹配的主密钥。
+    if [[ "$file" != *.gpg ]]; then
+        grep -qx -- '-----BEGIN PGP PUBLIC KEY BLOCK-----' "$file" || return 1
+        grep -qx -- '-----END PGP PUBLIC KEY BLOCK-----' "$file" || return 1
+    fi
     gpg="$(find_gpg)" || return 1
     home="$(mktemp -d "$WORK_DIR/gpg.XXXXXXXX")" || return 1
     chmod 0700 "$home" || return 1
@@ -2951,6 +3266,20 @@ validate_gpg_key() {
     if [[ "$exported" == *.asc ]]; then args+=(--armor); fi
     "${args[@]}" --export "$expected" > "$exported" 2>> "$LOG_FILE" || return 1
     [[ -s "$exported" ]]
+}
+
+prepare_docker_key() {
+    local url="$1" expected="$2" destination="$3" file
+    shift 3
+    for file in "$@"; do
+        if validate_gpg_key "$file" "$expected" "$destination"; then
+            info "复用已核对指纹的 Docker 官方公钥。"
+            return 0
+        fi
+    done
+    download_https_file "$url" "$WORK_DIR/docker-download.asc"
+    validate_gpg_key "$WORK_DIR/docker-download.asc" "$expected" "$destination" ||
+        die "Docker 官方公钥指纹验证失败。"
 }
 
 remove_temporary_docker_entries() {
@@ -2978,20 +3307,20 @@ remove_temporary_docker_entries() {
                         if (n) print ""
                         n=0
                     }
-                    /^[[:space:]]*$/ {flush(); in_uri=removed=0; keep=""; next}
+                    /^[ \t\r]*$/ {flush(); in_uri=removed=0; keep=""; next}
                     {
                         lines[++n]=$0
                         continuation[n]=0
-                        if ($0 ~ /^[[:space:]]*#/) next
+                        if ($0 ~ /^[ \t\r]*#/) next
                         text=$0
-                        if (tolower(text) ~ /^uris[[:space:]]*:/) {
+                        if (tolower(text) ~ /^uris[ \t\r]*:/) {
                             in_uri=1; first=n
                             sub(/^[^:]*:/, "", text)
-                        } else if (in_uri && text ~ /^[[:space:]]/) {
+                        } else if (in_uri && text ~ /^[ \t\r]/) {
                             continuation[n]=1
                         } else { in_uri=0; next }
                         sub(/#.*/, "", text)
-                        total=split(text, urls, /[[:space:]]+/)
+                        total=split(text, urls, /[ \t\r]+/)
                         for (i=1; i<=total; i++) {
                             if (!length(urls[i])) continue
                             if (tolower(urls[i]) ~ /^https?:\/\/download\.docker\.com\/linux\//)
@@ -3006,7 +3335,7 @@ remove_temporary_docker_entries() {
             *)
                 # 传统格式只匹配可选方括号之后的源地址，不检查行尾注释。
                 awk '
-                    tolower($0) ~ /^[[:space:]]*deb(-src)?[[:space:]]+(\[[^]]*\][[:space:]]+)?https?:\/\/download\.docker\.com\/linux\// { next }
+                    tolower($0) ~ /^[ \t\r]*deb(-src)?[ \t\r]+(\[[^]]*\][ \t\r]+)?https?:\/\/download\.docker\.com\/linux\// { next }
                     { print }
                 ' "$file" > "$tmp" ||
                     die "无法处理临时 Docker 软件源。"
@@ -3020,11 +3349,18 @@ remove_temporary_docker_entries() {
 
 # HTTP 404 / 410 才表示对应路径不存在。网络、TLS、签名错误均不得触发换源。
 repo_resource_exists() {
-    local url="$1" code
+    local url="$1" code rc=0
     code="$(curl -q -sSL --retry 2 --connect-timeout 10 --max-time 45 \
         --proto '=https' --proto-redir '=https' --tlsv1.2 \
-        -o /dev/null -w '%{http_code}' "$url" 2>> "$LOG_FILE")" ||
-        die "无法访问 Docker 仓库，请检查网络和 HTTPS 证书。"
+        -o /dev/null -w '%{http_code}' "$url" 2>> "$LOG_FILE")" || rc=$?
+    case "$rc" in
+        0) ;;
+        5|6) die "Docker 仓库或代理的 DNS 解析失败。" ;;
+        28) die "访问 Docker 仓库超时。" ;;
+        35|51|60|77) die "Docker 仓库 TLS 握手或证书校验失败。" ;;
+        129|130|143) exit "$rc" ;;
+        *) die "无法访问 Docker 仓库（curl 状态码 $rc）。" ;;
+    esac
     log_message "HTTP $code $url"
     case "$code" in
         200) return 0 ;;
@@ -3034,7 +3370,7 @@ repo_resource_exists() {
 }
 
 configure_apt_docker_repo() {
-    local base key signed_by source
+    local base key signed_by file
     (( !APT_DOCKER_READY )) || return 0
     [[ -n "$OS_CODENAME" ]] || die "缺少发行代号，无法选择对应的 Docker 仓库。"
     prepare_apt
@@ -3045,28 +3381,36 @@ configure_apt_docker_repo() {
     fi
     info "正在验证 Docker 官方软件源…"
     base="https://download.docker.com/linux/$OS_ID"
-    key="$APT_TEMP_DIR/keyrings/docker.asc"
-    source="$APT_TEMP_DIR/sources.list.d/install-deps-docker.list"
-    [[ ! -e "$source" ]] || die "临时软件源名称冲突，已停止安装。"
     if ! find_gpg >/dev/null && dpkg --compare-versions "$APT_VERSION" lt 2.0; then
         (( !OPTIONAL )) || die "当前 APT 需要 GPG 验证公钥。"
         apt_install_safe gnupg
     fi
-    download_https_file "$base/gpg" "$key"
     if find_gpg >/dev/null; then
         signed_by="$APT_TEMP_DIR/keyrings/docker.gpg"
-        validate_gpg_key "$key" "$DOCKER_APT_FPR" "$signed_by" ||
-            die "Docker 公钥指纹验证失败。"
+        prepare_docker_key "$base/gpg" "$DOCKER_APT_FPR" "$signed_by" \
+            /etc/apt/keyrings/install-deps-docker-ce.{gpg,asc} \
+            /etc/apt/keyrings/docker.{gpg,asc} /usr/share/keyrings/docker-archive-keyring.gpg
         chmod 0644 "$signed_by"
     else
         # 现代 APT 能同时限定密钥文件和主密钥指纹。仅有 ASCII 文件头不能作为验证依据。
         dpkg --compare-versions "$APT_VERSION" ge 2.0 || die "缺少 GPG，无法核对公钥。"
+        key="$APT_TEMP_DIR/keyrings/docker.asc"
+        for file in /etc/apt/keyrings/install-deps-docker-ce.asc /etc/apt/keyrings/docker.asc; do
+            [[ -s "$file" && -f "$file" && ! -L "$file" ]] || continue
+            grep -qx -- '-----BEGIN PGP PUBLIC KEY BLOCK-----' "$file" || continue
+            cp -- "$file" "$key" || die "无法读取 Docker 公钥。"
+            break
+        done
+        [[ -s "$key" ]] || download_https_file "$base/gpg" "$key"
         chmod 0644 "$key"
         signed_by="$key,$DOCKER_APT_FPR"
     fi
+    # 用户的同名源文件中可能还有其他仓库。只创建、移除自己的临时条目。
+    APT_DOCKER_LIST="$(mktemp "$APT_TEMP_DIR/sources.list.d/install-deps-docker-XXXXXXXX.list")" ||
+        die "无法创建 Docker 临时软件源。"
     printf 'deb [arch=%s signed-by=%s] %s %s stable\n' \
-        "$ARCH" "$signed_by" "$base" "$OS_CODENAME" > "$source"
-    chmod 0644 "$source"
+        "$ARCH" "$signed_by" "$base" "$OS_CODENAME" > "$APT_DOCKER_LIST"
+    chmod 0644 "$APT_DOCKER_LIST"
     APT_UPDATED=0
     apt_update
     APT_DOCKER_READY=1
@@ -3094,9 +3438,8 @@ configure_rpm_docker_repo() {
     fi
     key="$WORK_DIR/docker-rpm.asc"
     source="$RPM_REPO_DIR/install-deps-docker.repo"
-    download_https_file "$DOCKER_RPM_BASE/gpg" "$WORK_DIR/docker-rpm-download.asc"
-    validate_gpg_key "$WORK_DIR/docker-rpm-download.asc" "$DOCKER_RPM_FPR" "$key" ||
-        die "Docker RPM 公钥指纹验证失败。"
+    prepare_docker_key "$DOCKER_RPM_BASE/gpg" "$DOCKER_RPM_FPR" "$key" \
+        /etc/pki/rpm-gpg/RPM-GPG-KEY-install-deps-docker-ce /etc/pki/rpm-gpg/RPM-GPG-KEY-docker
     chmod 0644 "$key"
     [[ ! -e "$source" ]] ||
         die "临时 Docker 软件源文件名称冲突。"
@@ -3173,9 +3516,8 @@ persist_root_file() {
 
 persist_apt_docker_repo() {
     local base key_source key_destination source_destination signed_by
-    local source_file targets target wanted parts file
-    source_file="$APT_TEMP_DIR/sources.list.d/install-deps-docker.list"
-    [[ -s "$source_file" && -f "$source_file" && ! -L "$source_file" ]] || return 0
+    local targets target wanted parts file
+    [[ -s "$APT_DOCKER_LIST" && -f "$APT_DOCKER_LIST" && ! -L "$APT_DOCKER_LIST" ]] || return 0
 
     base="https://download.docker.com/linux/$OS_ID"
     # 直接查询系统 APT 启用的二进制源，不使用本次安装的临时源。
@@ -3262,19 +3604,19 @@ rpm_docker_repo_enabled() {
         [[ -f "$file" ]] || continue
         # 按仓库段匹配启用状态和 baseurl，忽略注释及 gpgkey 等其他字段。
         if awk -v base="$DOCKER_RPM_BASE/" -v ver="$OS_MAJOR" -v arch="$ARCH" '
-            /^[[:space:]]*[#;]/ { next }
-            /^[[:space:]]*\[[^]]+\]/ {
+            /^[ \t\r]*[#;]/ { next }
+            /^[ \t\r]*\[[^]]+\]/ {
                 if (enabled && docker) found=1
                 section=1; enabled=1; docker=0; next
             }
             section {
-                sub(/^[[:space:]]+/, "")
-                sub(/[[:space:]]+$/, "")
-                if (tolower($0) ~ /^enabled[[:space:]]*=/) {
-                    sub(/^[^=]*=[[:space:]]*/, "")
+                sub(/^[ \t\r]+/, "")
+                sub(/[ \t\r]+$/, "")
+                if (tolower($0) ~ /^enabled[ \t\r]*=/) {
+                    sub(/^[^=]*=[ \t\r]*/, "")
                     enabled=(tolower($1) ~ /^(1|yes|true|on)$/)
-                } else if (tolower($0) ~ /^baseurl[[:space:]]*=/) {
-                    sub(/^[^=]*=[[:space:]]*/, "")
+                } else if (tolower($0) ~ /^baseurl[ \t\r]*=/) {
+                    sub(/^[^=]*=[ \t\r]*/, "")
                     # 兼容官方仓库的变量写法和已展开的固定路径。
                     docker=0
                     for (i=1; i<=NF && $i !~ /^[#;]/; i++) {
@@ -3353,80 +3695,10 @@ persist_docker_repo() {
 
 # ── Docker 候选来源与版本 ──────────────────────────────────
 
-candidate_origin_ok() {
-    local mode="$1"
-    local version="$2"
-    local policy="$3"
-    awk \
-        -v candidate="$version" \
-        -v mode="$mode" \
-        -v os="$OS_ID" \
-        -v suite="$OS_CODENAME" \
-        -v arch="$ARCH" '
-        function valid(   url,host,release,component,parts) {
-            if (NF<4 || ($4!=arch && $4!="all"))
-                return 0
-            url=$2
-            sub(/\/$/, "", url)
-            if (mode=="docker")
-                return url=="https://download.docker.com/linux/" os &&
-                       $3==suite "/stable"
-            if (url !~ /^https?:\/\//)
-                return 0
-            sub(/^https?:\/\//, "", url)
-            host=url
-            sub(/\/.*/, "", host)
-            sub(/:(80|443)$/, "", host)
-            if (host !~ /^[a-z0-9.-]+$/)
-                return 0
-            if (os=="debian" &&
-                host !~ /(^|\.)debian\.org$/ &&
-                host!="cloudfront.debian.net")
-                return 0
-            if (os=="ubuntu" && host !~ /(^|\.)ubuntu\.com$/)
-                return 0
-            if (os=="debian" && $3==suite "/updates/main") return 1
-            if (split($3,parts,"/")!=2)
-                return 0
-            release=parts[1]
-            component=parts[2]
-            return (release==suite ||
-                    release==suite "-updates" ||
-                    release==suite "-security" ||
-                    release==suite "-backports") &&
-                    component ~ /^(main|universe)$/
-        }
-        /^[[:space:]]*Version table:/ {
-            table=1
-            next
-        }
-        table && NF {
-            sub(/^[[:space:]]*\*\*\*[[:space:]]+/, "")
-            if (NF>=2 && $2 ~ /^-?[0-9]+$/) {
-                active=("v" $1=="v" candidate)
-                next
-            }
-            if (!active)
-                next
-            if (NF==2 &&
-                $1 ~ /^[0-9]+$/ &&
-                $2=="/var/lib/dpkg/status")
-                next
-            if ($1 !~ /^-?[0-9]+$/ || !valid())
-                bad=1
-            else
-                found=1
-        }
-        END {
-            exit !(found && !bad)
-        }
-    ' <<< "$policy"
-}
-
 verify_apt_candidate() {
     local package="$1"
     local mode="$2"
-    local policy candidate
+    local policy candidate releases=/dev/null
     VERIFIED_VERSION=""
     # 重复源等警告不属于版本表，保留在日志中，避免误作候选来源。
     policy="$(apt_cache policy "$package" 2>>"$LOG_FILE")" ||
@@ -3448,7 +3720,13 @@ verify_apt_candidate() {
     fi
     [[ "$candidate" =~ ^[0-9A-Za-z.+:~-]+$ ]] ||
         die "$package 的候选版本格式异常。"
-    candidate_origin_ok "$mode" "$candidate" "$policy" ||
+    if [[ "$mode" == distro ]]; then
+        releases="$WORK_DIR/apt-candidate-releases"
+        apt_cache policy > "$releases" 2>>"$LOG_FILE" || die "无法读取 APT 仓库发行信息。"
+    fi
+    printf '%s %s - %s\n' "$package" "$ARCH" "$candidate" > "$WORK_DIR/apt-candidate" ||
+        die "无法保存 $package 的候选版本。"
+    candidate_origin_ok "$WORK_DIR/apt-candidate" "$releases" - "$mode" <<< "$policy" ||
         die "$package 的来源、发行代号或架构不符合要求。"
     VERIFIED_VERSION="$candidate"
     return 0
@@ -3500,7 +3778,8 @@ queue_distro_compose() {
 queue_distro_engine() {
     DOCKER_PACKAGES=()
     if (( APT_DOCKER_READY )); then
-        rm -f -- "$APT_TEMP_DIR/sources.list.d/install-deps-docker.list"
+        rm -f -- "$APT_DOCKER_LIST" || die "无法撤下本次 Docker CE 临时源。"
+        APT_DOCKER_LIST=""
         APT_DOCKER_READY=0
         APT_UPDATED=0
     fi
@@ -3585,6 +3864,12 @@ ensure_docker_service() {
     fi
     is_systemd ||
         die "当前系统未使用 systemd，无法自动启动 Docker。"
+    # 正在启动或 API 暂时不可用时，不再次请求启动已运行的服务。
+    if timeout -k 2 10 systemctl is-active --quiet docker.service >/dev/null 2>&1; then
+        wait_for_docker || die "Docker 服务已运行，但本机 API 不可用，请检查套接字权限及客户端版本。"
+        DOCKER_RUNNING=1
+        return 0
+    fi
     timeout -k 5 30 systemctl cat docker.service \
         >/dev/null 2>&1 ||
         die "未找到 Docker 服务单元。"
@@ -3603,12 +3888,19 @@ read_docker_versions() {
     local versions client server
     versions="$(
         timeout -k 2 15 docker version \
-            --format '{{.Client.Version}}|{{.Server.Version}}' \
+            --format '{{.Client.Version}}|{{.Server.Version}}|{{.Server}}' \
             2>> "$LOG_FILE"
     )" || return 1
     [[ "$versions" == *"|"* ]] || return 1
+    # 真正的 Docker CLI 也能连接 Podman 兼容 API。只检查明确的服务端标识，
+    # 不要求旧版服务端提供 Platform 或 Components 字段。
+    if [[ "${versions,,}" == *"podman engine"* ]]; then
+        DOCKER_RUNNING=0
+        return 2
+    fi
     client="${versions%%|*}"
     server="${versions#*|}"
+    server="${server%%|*}"
     [[ "$client" =~ ^[0-9]+\.[0-9]+[0-9A-Za-z.+:~_-]*$ ]] || return 1
     [[ "$server" =~ ^[0-9]+\.[0-9]+[0-9A-Za-z.+:~_-]*$ ]] || return 1
     DOCKER_CLIENT_VERSION="$client"
@@ -3619,7 +3911,7 @@ read_docker_versions() {
 check_existing_docker() {
     local identity
     DOCKER_AVAILABLE=0
-    if pkg_installed podman-docker; then
+    if pkg_installed podman-docker || [[ /var/run/docker.sock -ef /run/podman/podman.sock ]]; then
         if (( CHECK_ONLY )); then
             record_failure "检测到 Podman 的 Docker 兼容层。"
             return 0
@@ -3627,6 +3919,10 @@ check_existing_docker() {
         die "检测到 Podman 的 Docker 兼容层，拒绝替换现有运行时。"
     fi
     if ! command_exists docker; then
+        if (( CHECK_ONLY )); then
+            missing "Docker Engine"
+            ERROR_COUNT=$((ERROR_COUNT + 1))
+        fi
         return 0
     fi
     if ! identity="$(
@@ -3659,7 +3955,7 @@ check_existing_docker() {
 }
 
 install_docker_engine() {
-    local package
+    local package units
     local conflicts=(docker-ce docker-ce-cli)
     (( !CHECK_ONLY )) || die "仅检查模式不安装 Docker。"
     is_systemd || die "新装 Docker 需要运行中的 systemd。"
@@ -3676,6 +3972,19 @@ install_docker_engine() {
     if command_exists dockerd || [[ -S /var/run/docker.sock ]]; then
         die "检测到已有 Docker 服务或套接字，已停止自动安装。"
     fi
+    # 自定义服务可能使用绝对路径启动 dockerd，或尚未创建套接字。
+    units="$(timeout -k 2 15 systemctl list-unit-files --no-legend --no-pager 2>>"$LOG_FILE")" ||
+        die "无法读取 systemd 服务列表，不能确认是否已有 Docker 服务。"
+    if grep -Eq '^[[:space:]]*docker\.(service|socket)[[:space:]]' <<< "$units"; then
+        die "已有 Docker 服务或套接字单元，但客户端不可用，请先检查原安装。"
+    fi
+    if ! pkg_installed containerd.io; then
+        for package in containerd runc; do
+            if command_exists "$package" && ! pkg_installed "$package"; then
+                die "检测到来源不明的 $package，已停止安装以免覆盖原有运行时。"
+            fi
+        done
+    fi
     info "正在查找适用于 $OS_PRETTY / $ARCH 的 Docker 软件包…"
     queue_engine
     (( ${#DOCKER_PACKAGES[@]} > 0 )) || die "没有可验证的 Docker 安装计划。"
@@ -3691,15 +4000,10 @@ install_docker_engine() {
 }
 
 check_engine() {
+    local rc=0 reason="无法读取 Docker 客户端或服务端版本。"
     check_existing_docker
     if (( !DOCKER_AVAILABLE )); then
-        if (( CHECK_ONLY )); then
-            if ! command_exists docker && ! pkg_installed podman-docker; then
-                missing "Docker Engine"
-                ERROR_COUNT=$((ERROR_COUNT + 1))
-            fi
-            return 0
-        fi
+        (( !CHECK_ONLY )) || return 0
         install_docker_engine
     fi
     if ! ensure_docker_service; then
@@ -3710,12 +4014,14 @@ check_engine() {
         fi
         return 0
     fi
-    if ! read_docker_versions; then
+    read_docker_versions || rc=$?
+    if (( rc != 0 )); then
+        if (( rc == 2 )); then reason="本机 Docker 套接字连接到 Podman 兼容服务。"; fi
         if (( CHECK_ONLY )); then
-            record_failure "无法读取 Docker 客户端或服务端版本。"
+            record_failure "$reason"
             return 0
         fi
-        die "无法读取 Docker 客户端或服务端版本。"
+        die "$reason"
     fi
     if [[ "$DOCKER_CLIENT_VERSION" != "$DOCKER_SERVER_VERSION" ]]; then
         ui_field "客户端版本" "$DOCKER_CLIENT_VERSION"
@@ -3880,7 +4186,9 @@ finish_optional() {
         rm -rf --one-file-system -- "$APT_TEMP_DIR" || exit 1
     fi
     # 安装结束后，写入仓库或保存结果失败也必须传回主进程。
-    if (( rc >= 128 || IN_TRANSACTION || (rc != 0 && INSTALL_COUNT > previous_install_count) )) ||
+    if (( rc == 129 || rc == 130 || rc == 143 )); then
+        printf '%s\n' "$rc" > "$WORK_DIR/buildx-status" || exit 1
+    elif (( rc >= 128 || IN_TRANSACTION || (rc != 0 && INSTALL_COUNT > previous_install_count) )) ||
         [[ -e "$WORK_DIR/rpm-plan.commit" ]]; then
         printf 'failed\n' > "$WORK_DIR/buildx-status" || exit 1
     elif (( rc != 0 )); then
@@ -3920,7 +4228,7 @@ try_buildx() {
         printf '%s\n' "$INSTALL_COUNT" "$UPGRADE_COUNT" "$SOURCE_MODE" "$RPM_AUDIT_COUNT" "$APT_DOCKER_SOURCE_WARNING" > "$WORK_DIR/buildx-result"
     ) 4>&1 > "$WORK_DIR/buildx-output" 2>&1
     cat "$WORK_DIR/buildx-output" >> "$LOG_FILE"
-    if (( VERBOSE )); then cat "$WORK_DIR/buildx-output"; fi
+    if (( VERBOSE )); then redact_log < "$WORK_DIR/buildx-output"; fi
     # 归档源写回发生在选包之前，即使随后跳过补装也要提示。
     while IFS= read -r repo_warning; do
         warn "$repo_warning"
@@ -3934,6 +4242,7 @@ try_buildx() {
         die "无法读取 Buildx 安装状态。"
     case "$status" in
         done|skipped|failed) ;;
+        129|130|143) exit "$status" ;;
         *) die "Buildx 状态文件内容异常，已停止后续处理。" ;;
     esac
     case "$status" in
@@ -3972,7 +4281,7 @@ check_system() {
     ui_field "包管理器" "$PKG_MANAGER"
     log_message "OS=$OS_ID VERSION=$OS_VERSION SUITE=$OS_CODENAME ARCH=$ARCH MODE=$mode"
     if [[ "$OS_FAMILY" == deb ]]; then
-        if ! deb_pkg_installed dpkg; then
+        if ! deb_pkg_installed dpkg "$ARCH"; then
             if (( CHECK_ONLY )); then
                 record_failure "dpkg 数据库中找不到 dpkg 本身，无法确认包状态。"
                 BASE_UNKNOWN=1
@@ -4044,8 +4353,8 @@ check_base() {
         desc="$package"
         if [[ "$OS_FAMILY" == rpm ]]; then
             case "$package" in
-                curl) pkg_installed curl || desc="curl（curl-minimal）" ;;
-                git) pkg_installed git || desc="git（git-core）" ;;
+                curl) pkg_installed curl "$ARCH" || desc="curl（curl-minimal）" ;;
+                git) pkg_installed git "$ARCH" || desc="git（git-core）" ;;
             esac
         fi
         installed "$desc"
