@@ -14,7 +14,7 @@
 适用于使用 systemd 运行 AriNode 的 Linux 主机。
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/manfly17/xboard-node-tools/main/AriNode-5.0.sh \
+curl -fsSL https://raw.githubusercontent.com/manfly17/xboard-node-tools/main/AriNode.sh \
   -o /root/AriNode.sh && \
 chmod +x /root/AriNode.sh && \
 ln -sfn /root/AriNode.sh /usr/local/bin/ari-node && \
@@ -32,7 +32,7 @@ ari-node
 适用于使用 Docker Compose 部署 Xboard-Node 的 Linux 主机。首次部署前，请确认 Docker Engine 与 Docker Compose V2 已安装；也可先运行下方的系统依赖安装脚本。
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/manfly17/xboard-node-tools/main/xboard-node-5.0.sh \
+curl -fsSL https://raw.githubusercontent.com/manfly17/xboard-node-tools/main/xboard-node.sh \
   -o /root/xboard-node.sh && \
 chmod +x /root/xboard-node.sh && \
 ln -sfn /root/xboard-node.sh /usr/local/bin/xbnode && \
@@ -75,7 +75,7 @@ bash /root/akdns.sh
 ### 系统清理工具
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/manfly17/xboard-node-tools/main/sys-clean-4.6.sh \
+curl -fsSL https://raw.githubusercontent.com/manfly17/xboard-node-tools/main/sys-clean.sh \
   -o /root/sys-clean.sh && \
 chmod +x /root/sys-clean.sh && \
 bash /root/sys-clean.sh
@@ -111,7 +111,7 @@ bash /root/fix-time.sh
 安装内容包括 Docker CE、Docker CLI、containerd、Docker Buildx、Docker Compose V2，以及 ca-certificates、curl、git、python3。脚本会优先保留已有 Docker 组件和依赖，不主动升级或替换。
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/manfly17/xboard-node-tools/main/install-deps-2.5.sh \
+curl -fsSL https://raw.githubusercontent.com/manfly17/xboard-node-tools/main/install-deps.sh \
   -o /root/install-deps.sh && \
 chmod +x /root/install-deps.sh && \
 bash /root/install-deps.sh
