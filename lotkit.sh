@@ -1,12 +1,21 @@
 #!/usr/bin/env bash
 # LotSpeed 编译环境安装脚本。仅接管 /opt/lotspeed 的默认 GNU make 目标。
 # uk0/lotspeed ml-tcp 3df7cb1e3526526496191edb00e2e4e92e7da761
+# 启动检查和日志故障不能依赖 Bash 界面或日志函数。
+lotkit_error_line() {
+    if [ -t 2 ] && [ -n "${TERM:-}" ] && [ "$TERM" != dumb ] && [ "$TERM" != unknown ] && [ -z "${NO_COLOR+x}" ]; then
+        printf '  \033[31m[错误] %s\033[0m\n' "$1" >&2
+    else
+        printf '  [错误] %s\n' "$1" >&2
+    fi
+}
 if [ -z "${BASH_VERSION:-}" ] || [ "${BASH_VERSION%%.*}" -lt 4 ]; then
-    printf '%s\n' '需要 Bash 4.0 或更高版本。' >&2
+    lotkit_error_line '需要 Bash 4.0 或更高版本。'
     exit 2
 fi
 if [[ ${BASH_SOURCE[0]:-} != "$0" ]]; then
-    printf '%s\n' '请保存文件并运行 bash lotkit.sh。' >&2
+    lotkit_error_line '请保存文件并运行 bash lotkit.sh。'
+    unset -f lotkit_error_line
     return 2
 fi
 set -Eeuo pipefail
@@ -27,7 +36,7 @@ readonly SERVICE=lotspeed-boot.service
 KREL='' MODDIR='' flavor=deb os='' osver='' suite='' stream=0
 stage='' state='' work='' active='' pkgdir='' ip_stage=''
 run_log='' logdir='' ask_log=0 verbose=0 prepared=0
-cyan='' amber='' red='' reset='' pad='    ' rule=''
+cyan='' green='' amber='' red='' reset='' pad='    ' rule=''
 if [[ ${LS_VERBOSE:-0} == 1 ]]; then verbose=1; fi
 
 ui_start() {
@@ -36,8 +45,8 @@ ui_start() {
     if [[ -t $fd ]]; then
         size=$(stty size <&"$fd" 2>/dev/null || true)
         if [[ ${size##* } =~ ^[1-9][0-9]*$ ]]; then cols=${size##* }; fi
-        if [[ -n ${TERM:-} && $TERM != dumb && -z ${NO_COLOR+x} ]]; then
-            cyan=$'\033[36m' amber=$'\033[33m' red=$'\033[31m' reset=$'\033[0m'
+        if [[ -n ${TERM:-} && $TERM != dumb && $TERM != unknown && -z ${NO_COLOR+x} ]]; then
+            cyan=$'\033[36m' green=$'\033[32m' amber=$'\033[33m' red=$'\033[31m' reset=$'\033[0m'
         fi
     fi
     [[ $cols =~ ^[1-9][0-9]{0,3}$ ]] || cols=80
@@ -50,20 +59,23 @@ ui_start() {
 }
 heading() { printf '\n  %s%s%s\n  %s\n' "$cyan" "$1" "$reset" "$rule"; }
 ui_print() {
-    local msg=$1
+    local msg=$1 color=${2:-} fd=2
+    # 只在终端渲染颜色，正文和日志不写入转义序列。
+    if [[ -n $run_log ]]; then fd=8; fi
+    printf '%s%s%s\n' "$color" "$msg" "${color:+$reset}" >&"$fd"
     if [[ -n $run_log ]]; then
-        printf '%s\n' "$msg" >&8
         printf '%s\n' "$msg" >>"$run_log" || log_error
-    else
-        printf '%s\n' "$msg" >&2
     fi
 }
-step() { ui_print "  ${cyan}[$1/3]$reset $2"; }
+step() { ui_print "  [$1/3] $2" "$cyan"; }
+progress() { ui_print "$pad$1" "$cyan"; }
 info() { ui_print "$pad$*"; }
 field() { info "$1  $2"; }
-warn() { ui_print "  ${amber}[提示]$reset $1"; }
+success() { ui_print "$pad$1" "$green"; }
+warn() { ui_print "  [警告] $1" "$amber"; }
+error() { ui_print "  [错误] $1" "$red"; }
 die() {
-    ui_print "  ${red}[失败]$reset $1"
+    error "$1"
     if [[ -n ${2:-} ]]; then info "$2"; fi
     exit 1
 }
@@ -73,18 +85,18 @@ detail() {
 }
 usage() {
     heading 'LotSpeed 编译环境安装脚本'
-    cat <<'HELP'
+    cat <<HELP
   bash lotkit.sh
     安装编译依赖和 iperf3，试编译 LotSpeed 5.6。
     不加载模块，不修改网络参数或默认编译器。
 
   支持 Debian、Ubuntu 和 CentOS，需 root 权限。
-  BBRplus 内核（x86_64）
+  ${cyan}BBRplus 内核（x86_64）$reset
     Debian / Ubuntu   6.0.19、6.2.16、6.3.13
                       6.4.16、6.5.13、6.7.9
     EL7 / EL8         6.7.9
 
-  其他操作
+  ${cyan}其他操作$reset
     bash lotkit.sh verify
       检查已加载的模块、网络设置和自启配置
     bash lotkit.sh after-reboot
@@ -93,7 +105,7 @@ usage() {
       移除编译入口和私有构建文件
       保留模块、网络设置、系统包和 iperf3
 
-  显示选项
+  ${cyan}显示选项$reset
     LS_VERBOSE=1 bash lotkit.sh
       输出详细日志，分享前请检查敏感信息
     NO_COLOR=1 bash lotkit.sh
@@ -112,7 +124,7 @@ start_log() {
     printf 'LotKit | %s | %s\n' "$1" "$(date '+%Y-%m-%d %H:%M:%S %z')" || log_error
 }
 log_error() {
-    printf '%s\n' '  [失败] 无法写入临时日志，请检查 /tmp 空间和权限。' >&8
+    lotkit_error_line '无法写入临时日志，请检查 /tmp 空间和权限。' 2>&8
     exit 1
 }
 redact_log() {
@@ -150,7 +162,7 @@ show_failure_log() {
         case $choice in
             1|'') break ;;
             0) return 0 ;;
-            *) printf '  请输入 1 或 0。\n' ;;
+            *) printf '  %s[警告] 请输入 1 或 0。%s\n' "$amber" "$reset" ;;
         esac
     done
     heading '执行日志'
@@ -162,11 +174,11 @@ discard() {
     [[ -n $dir && $dir != / && ! -L $dir ]] || return 1
     if [[ $dir == "$BASE"/.* ]] &&
         ! awk -v d="$dir" '$5==d || index($5,d"/")==1 {found=1} END {exit found}' /proc/self/mountinfo; then
-        printf '  [失败] 无法排除目录内有挂载点，已保留原目录。\n' >&2
+        lotkit_error_line '无法排除目录内有挂载点，已保留原目录。'
         return 1
     fi
     rm -rf --one-file-system -- "$dir" || {
-        printf '  [失败] 目录清理失败，请检查磁盘和文件权限。\n' >&2
+        lotkit_error_line '目录清理失败，请检查磁盘和文件权限。'
         return 1
     }
 }
@@ -184,7 +196,7 @@ cleanup() {
         if [[ ! -f $stage/GNUmakefile || -e $stage/new-entry || ! -f $ENTRY ]]; then
             discard "$stage" || rc=1
         elif ! cmp -s "$stage/GNUmakefile" "$ENTRY"; then
-            printf '  [提示] 请核对未发布的目录 %s\n' "$stage" >&2
+            printf '  %s[警告] 请核对未发布的目录 %s%s\n' "$amber" "$stage" "$reset" >&2
         fi
     fi
     if [[ -n $ip_stage && ! /usr/local/bin/iperf3 -ef $ip_stage/run ]]; then
@@ -199,7 +211,7 @@ cleanup() {
     fi
     if [[ -n $logdir ]]; then discard "$logdir" || rc=1; fi
     if (( rc == 0 && prepared )); then
-        printf '%s\n' 'LotSpeed 编译环境已就绪，试编译已通过。' >&2 || rc=1
+        printf '%s%s%s\n' "$green" 'LotSpeed 编译环境已就绪，试编译已通过。' "$reset" >&2 || rc=1
     fi
     exit "$rc"
 }
@@ -207,7 +219,7 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 trap 'exit 129' HUP
-trap 'ui_print "  ${red}[失败]$reset 第 $LINENO 行执行失败（退出码 $?）。"' ERR
+trap 'error "第 $LINENO 行执行失败（退出码 $?）。"' ERR
 
 digest() { sha256sum -- "$1" | cut -d' ' -f1; }
 matches() {
@@ -493,7 +505,7 @@ apt_deps() {
             live-base) label='官方主源' ;;
             archive-base) label='归档主源' ;;
         esac
-        info "正在检查$label（${suite:-$os}）。"
+        progress "正在检查$label（${suite:-$os}）。"
         if logged apt-get "${opts[@]}" update; then
             if apt_attempt "${opts[@]}"; then
                 discard "$pkgdir" || die '清理 APT 缓存失败。'
@@ -560,7 +572,7 @@ rpm_deps() {
         pkgdir=''
         return 1
     fi
-    info "正在检查 CentOS $osver 官方备用源。"
+    progress "正在检查 CentOS $osver 官方备用源。"
     if ! logged "$manager" "${opts[@]}" --setopt="reposdir=$pkgdir" --setopt="cachedir=$pkgdir/cache" \
         --disablerepo='*' --enablerepo='ls-*' -y install "$@" ||
         grep -Eqi '^No package .+ available|^No match for argument:' "$logdir/tool.log"; then
@@ -602,7 +614,7 @@ ensure_tools() {
         if [[ $seen != *" $pkg "* ]]; then missing+=("$pkg"); seen+="$pkg "; fi
     done
     if (( ${#missing[@]} )); then
-        info "正在安装依赖  ${missing[*]}"
+        progress "正在安装依赖  ${missing[*]}"
         install_packages "${missing[@]}" || die '无法获取所需软件包。' '请检查网络、系统时间、HTTPS 支持、发行版密钥及软件源。'
         hash -r
     fi
@@ -690,7 +702,7 @@ private_iperf3() {
     fi
     safe_path /usr/local/bin || die '请核对 /usr/local/bin 的所有者和写权限。'
     disk_space /opt 48
-    info '原生仓库未提供可用包，正在准备独立版 iperf3。'
+    warn '原生仓库未提供可用包，正在准备独立版 iperf3。'
     iperf_packages > "$work/iperf.list"
     unpack_packages "$root" "$work/iperf.list"
     ip_stage=$(mktemp -d /opt/lotkit-iperf3.XXXXXXXXXX)
@@ -709,7 +721,7 @@ private_iperf3() {
 ensure_iperf3() {
     local bin version
     if ! bin=$(type -P iperf3); then
-        info '正在安装 iperf3。'
+        progress '正在安装 iperf3。'
         if ! install_packages iperf3; then
             private_iperf3
         fi
@@ -718,7 +730,7 @@ ensure_iperf3() {
     fi
     safe_path "${bin%/*}" || die 'iperf3 所在目录可被其他用户写入，请检查权限。'
     version=$(iperf_version "$bin") || die 'iperf3 版本检查失败。' '请检查 iperf3 --version 的输出和共享库依赖。'
-    field 'iperf3' "${version##* }"
+    success "iperf3  ${version##* }"
 }
 # GNU make 优先读取 GNUmakefile。原安装器只下载 Makefile 和 lotspeed.c。
 # clean 无需删除旧 .ko，每次构建都在独立的空目录完成。
@@ -890,7 +902,7 @@ rpm_headers() {
     print "#define " key2 " " v >autoh
 }
     ' "$k/.config"
-    info "已匹配 $flavor 的内核配置和符号表。"
+    success "已匹配 $flavor 的内核配置和符号表。"
 }
 # 用有序文件摘要和链接目标核验整棵树。保留发行包中指向未附带 DTS 目录的相对链接。
 tree_hash() (
@@ -932,13 +944,13 @@ valid_tree() {
 prepare_headers() {
     local k=$state/headers sum
     if [[ $flavor == deb && -d $header_src ]] && clean_tree "$header_src"; then
-        info '正在核对本机内核头文件。'
+        progress '正在核对本机内核头文件。'
         if cp -a -- "$header_src" "$k" && clean_tree "$k" && sum=$(tree_hash "$k") &&
            [[ $sum == "$TREESHA" ]] && valid_tree "$k"; then return 0; fi
         discard "$k"
         warn '本机头文件不完整或与发布包不同，改用独立副本。'
     fi
-    info '正在下载并校验配套的内核头文件。'
+    progress '正在下载并校验配套的内核头文件。'
     fetch "$work/headers.deb" "$HEADSHA" "$HEADURL"
     extract_deb "$work/headers.deb" "$work/header-root"
     mv -T -- "$work/header-root$header_src" "$k"
@@ -979,7 +991,7 @@ wrap_tool() {
 }
 private_gcc() {
     local tool
-    info '正在准备私有 GCC 12、GNU make 和运行库。'
+    progress '正在准备私有 GCC 12、GNU make 和运行库。'
     space 190
     mkdir -p "$state/bin/include" "$state/runtime"
     packages > "$work/packages"
@@ -1159,7 +1171,7 @@ prepare_patch() {
     build_hash > "$state/build.sha256"
     mkdir "$state/probe"
     cp "$state/GNUmakefile" "$work/lotspeed.c" "$work/Makefile" "$state/probe/"
-    info '正在验证独立编译入口。'
+    progress '正在验证独立编译入口。'
     if ! logged make -C "$state/probe" clean || ! logged make -C "$state/probe"; then
         die '持久化入口复测失败，已保留原编译环境。' '请检查 GNU make 和详细日志。'
     fi
@@ -1216,7 +1228,7 @@ menu_build() {
         matches "$state/preflight.ko" "$(cat "$state/preflight.sha256")" || die '试编译缓存校验失败，保留已有模块。'
         cp "$state/preflight.ko" "$work/lotspeed.ko"
         verify_ko "$work/lotspeed.ko" "$state/headers/Module.symvers"
-        info '采用同内核、同源码且已复核的本机产物。'
+        success '采用同内核、同源码且已复核的本机产物。'
     fi
     check_sources "$PWD"
     if (( trial )); then
@@ -1282,7 +1294,7 @@ verify_running() {
     fi
     [[ $(cat /sys/module/lotspeed/version) == 5.6 ]] || die '运行模块的版本不是 5.6。'
     grep -qw lotspeed /proc/sys/net/ipv4/tcp_available_congestion_control || die '内核尚未注册 lotspeed 算法。'
-    field '内核模块' 'LotSpeed 5.6 已加载'
+    success '内核模块  LotSpeed 5.6 已加载'
     step 2 '检查网络设置'
     algo=$(sysctl -n net.ipv4.tcp_congestion_control)
     fq=$(sysctl -n net.core.default_qdisc)
@@ -1306,9 +1318,9 @@ verify_running() {
         [[ $boot =~ ^[0-9a-f-]{36}$ && $boot != "$record_boot" ]] || die '无法确认正式构建后系统已经重启。'
         systemctl is-active --quiet "$SERVICE" || die "本次启动后服务未运行，请检查 $SERVICE 的日志。"
         [[ $(systemctl show -p Result "$SERVICE") == Result=success ]] || die '服务启动结果异常。'
-        info '已确认重启，LotSpeed 和自启服务运行正常。'
+        success '已确认重启，LotSpeed 和自启服务运行正常。'
     else
-        info 'LotSpeed 已生效，自启服务已启用。'
+        success 'LotSpeed 已生效，自启服务已启用。'
     fi
 }
 remove_patch() {
@@ -1318,14 +1330,14 @@ remove_patch() {
     check_removal
     rm -- "$ENTRY"
     discard "$active" || die '已移除入口，但私有目录清理失败。'
-    info '已移除编译环境，保留模块、系统软件包和 iperf3。'
+    success '已移除编译环境，保留模块、系统软件包和 iperf3。'
 }
 main() {
     local action=${1-prepare}
     action=${action#--}
     if [[ $action == -h ]]; then action=help; fi
+    if (( $# > 1 )); then lotkit_error_line '一次只能指定一个操作。'; exit 2; fi
     ui_start "$action"
-    if (( $# > 1 )); then ui_print '  [失败] 一次只能指定一个操作。'; exit 2; fi
     case $action in
         help) usage; return 0 ;;
         prepare) heading 'LotSpeed 编译环境安装脚本' >&2 ;;
@@ -1333,7 +1345,7 @@ main() {
         after-reboot) heading '复查 LotSpeed 重启状态' >&2 ;;
         remove) heading '移除 LotSpeed 编译环境' >&2 ;;
         build) ;;
-        *) ui_print '  [失败] 未知操作，请运行 bash lotkit.sh --help。'; exit 2 ;;
+        *) error '未知操作，请运行 bash lotkit.sh --help。'; exit 2 ;;
     esac
     (( EUID == 0 )) || die '需要 root 权限，请以 root 身份运行。'
     if [[ $action == remove ]]; then remove_patch; return 0; fi
