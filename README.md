@@ -135,8 +135,6 @@ bash /root/lotkit.sh
 <details>
 <summary><strong>查看常用命令</strong></summary>
 
-按上方命令安装后，请先执行 `cd /root`，再使用下表中的命令。
-
 | 命令 | 功能 |
 |---|---|
 | `bash lotkit.sh` | 自动部署编译环境 |
