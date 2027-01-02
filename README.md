@@ -120,9 +120,13 @@ bash /root/install-deps.sh
 ### TCP加速 一键安装管理脚本
 
 ```bash
-wget -N --no-check-certificate "https://github.000060000.xyz/tcpx.sh" && \
-chmod +x tcpx.sh && \
-./tcpx.sh
+bash <(curl -fsSL https://raw.githubusercontent.com/ylx2016/Linux-NetSpeed/master/tcpx.sh)
+```
+
+安装后运行：
+
+```bash
+tcpx
 ```
 
 ### LotKit 一键安装LotSpeed 编译环境
