@@ -120,7 +120,11 @@ bash /root/install-deps.sh
 ### TCP加速 一键安装管理脚本
 
 ```bash
-bash <(curl -fsSL https://raw.githubusercontent.com/ylx2016/Linux-NetSpeed/master/tcpx.sh)
+curl -fsSL https://raw.githubusercontent.com/ylx2016/Linux-NetSpeed/master/tcpx.sh \
+  -o /root/tcpx.sh && \
+chmod 700 /root/tcpx.sh && \
+bash -n /root/tcpx.sh && \
+bash /root/tcpx.sh
 ```
 
 安装后运行：
