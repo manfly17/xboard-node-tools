@@ -117,6 +117,24 @@ chmod +x /root/install-deps.sh && \
 bash /root/install-deps.sh
 ```
 
+## TCP加速 一键安装管理脚本
+
+```bash
+wget -N --no-check-certificate "https://github.000060000.xyz/tcpx.sh" && chmod +x tcpx.sh && ./tcpx.sh
+```
+
+### LotKit
+
+安装 **LotSpeed 编译环境**。
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/manfly17/xboard-node-tools/main/lotkit.sh \
+  -o /root/lotkit.sh && \
+chmod 700 /root/lotkit.sh && \
+bash -n /root/lotkit.sh && \
+bash /root/lotkit.sh
+```
+
 ## 更新与维护
 
 - **更新后端程序：** 打开对应节点管理菜单 `10 → 1`，进入“版本与升级”，按提示检查并升级 AriNode 或 Xboard-Node 后端程序。
