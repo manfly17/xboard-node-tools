@@ -132,6 +132,22 @@ bash -n /root/lotkit.sh && \
 bash /root/lotkit.sh
 ```
 
+<details>
+<summary><strong>查看常用命令</strong></summary>
+
+按上方命令安装后，请先执行 `cd /root`，再使用下表中的命令。
+
+| 命令 | 功能 |
+|---|---|
+| `bash lotkit.sh` | 自动部署编译环境 |
+| `bash lotkit.sh check` | 只读环境预检 |
+| `bash lotkit.sh verify` | 检查运行状态 |
+| `bash lotkit.sh after-reboot` | 重启后复查 |
+| `bash lotkit.sh remove` | 移除编译环境，保留 iperf3 |
+| `bash lotkit.sh --help` | 查看帮助 |
+
+</details>
+
 ### TCP 网络加速管理
 
 ```bash
