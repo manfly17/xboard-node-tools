@@ -123,9 +123,7 @@ bash /root/install-deps.sh
 wget -N --no-check-certificate "https://github.000060000.xyz/tcpx.sh" && chmod +x tcpx.sh && ./tcpx.sh
 ```
 
-### LotKit
-
-安装 **LotSpeed 编译环境**。
+### LotKit 一键安装LotSpeed 编译环境
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/manfly17/xboard-node-tools/main/lotkit.sh \
