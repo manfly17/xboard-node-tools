@@ -122,6 +122,16 @@ chmod +x /root/install-deps.sh && \
 bash /root/install-deps.sh
 ```
 
+### LotSpeed 编译环境部署
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/manfly17/xboard-node-tools/main/lotkit.sh \
+  -o /root/lotkit.sh && \
+chmod 700 /root/lotkit.sh && \
+bash -n /root/lotkit.sh && \
+bash /root/lotkit.sh
+```
+
 ### TCP 网络加速管理
 
 ```bash
@@ -138,15 +148,42 @@ bash /root/tcpx.sh
 tcpx
 ```
 
-### LotSpeed 编译环境部署
+ <details>
+<summary><strong>查看 LotSpeed 激进配置与常用命令</strong></summary>
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/manfly17/xboard-node-tools/main/lotkit.sh \
-  -o /root/lotkit.sh && \
-chmod 700 /root/lotkit.sh && \
-bash -n /root/lotkit.sh && \
-bash /root/lotkit.sh
+# 1. 初始化配置文件
+/usr/local/bin/lotspeed save
+
+# 2. 设置全局速率上限：10 Gbps（1250000000 Bytes/s）
+sed -i 's/lotserver_rate=.*/lotserver_rate=1250000000/g' /etc/lotspeed/config.conf
+
+# 3. 设置最大拥塞窗口：30000 packets
+sed -i 's/lotserver_max_cwnd=.*/lotserver_max_cwnd=30000/g' /etc/lotspeed/config.conf
+
+# 4. 设置 FAST Alpha：45
+sed -i 's/lotserver_fast_alpha=.*/lotserver_fast_alpha=45/g' /etc/lotspeed/config.conf
+
+# 5. 设置 Brave Push：18%
+sed -i 's/lotserver_brave_push_pct=.*/lotserver_brave_push_pct=18/g' /etc/lotspeed/config.conf
+
+# 6. 开启 Turbo Mode
+sed -i 's/lotserver_turbo=.*/lotserver_turbo=Y/g' /etc/lotspeed/config.conf
+
+# 7. 关闭 Safe Mode
+sed -i 's/lotserver_safe_mode=.*/lotserver_safe_mode=N/g' /etc/lotspeed/config.conf
+
+# 8. 重新加载配置
+/usr/local/bin/lotspeed load
+
+# 9. 保存配置
+/usr/local/bin/lotspeed save
+
+# 10. 查看运行状态
+/usr/local/bin/lotspeed status
 ```
+
+</details>
 
 ## 更新与维护
 
