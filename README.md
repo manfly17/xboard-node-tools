@@ -2,7 +2,7 @@
 
 <p align="center">
   <strong>Xboard 节点管理脚本与配套 Linux 工具</strong><br>
-  面向 AriNode 与 Xboard-Node 的统一节点管理工具集，提供节点部署、双内核管理、DNS 配置、TLS 证书管理、备份恢复及 Linux 系统维护等功能。
+  面向 AriNode 与 Xboard-Node 的节点管理工具集，提供节点部署、双内核管理、DNS 配置、TLS 证书管理、备份恢复及 Linux 系统维护等功能。
 </p>
 
 ---
