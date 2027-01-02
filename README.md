@@ -92,6 +92,9 @@ bash -n /root/fix-time.sh && \
 bash /root/fix-time.sh
 ```
 
+<details>
+<summary><strong>查看常用命令</strong></summary>
+
 | 功能 | 命令 |
 |---|---|
 | 打开菜单 | `bash /root/fix-time.sh` |
@@ -105,6 +108,8 @@ bash /root/fix-time.sh
 | 查看版本号 | `bash /root/fix-time.sh --version` |
 | 查看帮助 | `bash /root/fix-time.sh --help` |
 | 指定上海时区 | `bash /root/fix-time.sh Asia/Shanghai` |
+
+</details>
 
 ### Docker 环境与基础依赖安装（仅 Xboard-Node需要）
 
