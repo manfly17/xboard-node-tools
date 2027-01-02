@@ -2,7 +2,7 @@
 
 <p align="center">
   <strong>Xboard 节点管理脚本与配套 Linux 工具</strong><br>
-  面向 AriNode 与 Xboard-Node 的统一管理工具集，提供节点部署、双内核管理、DNS 配置、TLS 证书管理、备份恢复及 Linux 系统维护功能。
+  面向 AriNode 与 Xboard-Node 的统一节点管理工具集，提供节点部署、双内核管理、DNS 配置、TLS 证书管理、备份恢复及 Linux 系统维护等功能。
 </p>
 
 ---
@@ -61,7 +61,7 @@ xbnode
 
 ## 配套工具
 
-提供 DNS 管理、系统清理、时间校对及 Docker 环境与基础依赖安装等工具，可根据实际需求独立使用。
+除节点管理脚本外，项目还提供一组独立的 Linux 配套工具，涵盖 DNS 管理、系统清理、时间校对、Docker 环境部署及 TCP 网络优化等功能。
 
 ### AKDNS
 
@@ -111,7 +111,7 @@ bash /root/fix-time.sh
 
 </details>
 
-### Docker 环境与基础依赖安装（仅 Xboard-Node需要）
+### Docker 环境与基础依赖安装（仅 Xboard-Node 需要）
 
 安装内容包括 Docker CE、Docker CLI、containerd、Docker Buildx、Docker Compose V2，以及 ca-certificates、curl、git、python3。脚本会优先保留已有 Docker 组件和依赖，不主动升级或替换。
 
@@ -122,7 +122,7 @@ chmod +x /root/install-deps.sh && \
 bash /root/install-deps.sh
 ```
 
-### TCP加速 一键安装管理脚本
+### TCP 网络加速管理
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/ylx2016/Linux-NetSpeed/master/tcpx.sh \
@@ -138,7 +138,7 @@ bash /root/tcpx.sh
 tcpx
 ```
 
-### LotKit 一键安装LotSpeed 编译环境
+### LotSpeed 编译环境部署
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/manfly17/xboard-node-tools/main/lotkit.sh \
